@@ -1,5 +1,6 @@
 #pragma once
 #include "scene.hpp"
+#include "video.hpp"
 #include <memory>
 #include <string>
 #include <windows.h>
@@ -16,6 +17,7 @@ struct Overlay {
     bool cover{};
 };
 struct Stats {
+    VideoStatus video;
     std::string adapter;
     double gpuMs{}, peakMiB{};
     bool synced{};
@@ -28,11 +30,17 @@ struct Frame {
     Rupture breaks[4]{};
 };
 class Renderer {
+public:
+    Stats stats;
+private:
     struct Impl;
     std::unique_ptr<Impl> p;
 public:
-    Stats stats;
-    Renderer(HWND hwnd,int width,int height,const PixelData& atlas,FragmentPool& pool);
+    Renderer(HWND hwnd,int width,int height,const PixelData& atlas,FragmentPool& pool,VideoSettings settings={});
+    void settings(VideoSettings desired);
+    void begin(bool capped);
+    void message(UINT id);
+    void resetHistory();
     ~Renderer();
     void draw(Frame frame, const Batch& world, const Batch& dynamic, const Batch& transparent,
               const Batch& hand, const Overlay& ui, const std::string& capture = {});

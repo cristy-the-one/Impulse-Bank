@@ -1,4 +1,5 @@
 #include "render.hpp"
+#include "streamline.hpp"
 #include "meshes.hpp"
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -19,6 +20,7 @@ using Address=D3D12_GPU_VIRTUAL_ADDRESS;
 static constexpr auto colorFormat=DXGI_FORMAT_R8G8B8A8_UNORM, hdrFormat=DXGI_FORMAT_R16G16B16A16_FLOAT;
 static constexpr int frames=2, shadowSize=3072, capacity=32768, meshCount=(int)Mesh::Count;
 static constexpr auto readState=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+static constexpr auto computeRead=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 static constexpr auto depthWrite=D3D12_RESOURCE_STATE_DEPTH_WRITE;
 static constexpr auto targetState=D3D12_RESOURCE_STATE_RENDER_TARGET;
 static constexpr auto accelState=D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
@@ -83,7 +85,9 @@ struct Constants {
     Vec3 radiance; float pad;
     float width,height,invW,invH;
     Rupture breaks[4];
+    temporal::Constants temporal;
 };
+static_assert(sizeof(Constants)==336);
 struct BufferedFrame {
     ComPtr<ID3D12CommandAllocator> commands;
     Resource target, memory, times;
@@ -92,10 +96,14 @@ struct BufferedFrame {
 };
 struct Renderer::Impl {
     Stats& stats;
-    int w,h;
+    int w,h,rw{},rh{};
     ComPtr<IDXGIFactory6> factory;
     ComPtr<IDXGIAdapter3> adapter;
     ComPtr<ID3D12Device5> device;
+    Streamline streamline;
+    temporal::History history;
+    HWND window{};
+    bool generationLoaded{};
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12GraphicsCommandList4> cmd;
     ComPtr<IDXGISwapChain3> swap;
@@ -109,10 +117,13 @@ struct Renderer::Impl {
     BufferedFrame buffers[frames];
     Geometry geo;
     Resource mesh, shadow, depth, hdr, atlas, art[3], debris, tlas, scratch, blas[meshCount];
-    PSO opaque, shadowPass, transparent, weapon, sky, film, hud, fracture, chips, dust;
+    Resource vectors, resolved, hudless, overlay;
+    bool depthReadable{};
+    PSO prepass, opaque, shadowPass, transparent, weapon, sky, film, hud, fracture, chips, dust;
     D3D12_VERTEX_BUFFER_VIEW vb{};
     std::vector<Resource> staging;
-    Impl(HWND hwnd,int width,int height,const PixelData& font,Stats& info,FragmentPool& pool):stats(info),w(width),h(height) {
+    Impl(HWND hwnd,int width,int height,const PixelData& font,Stats& info,FragmentPool& pool,VideoSettings video)
+        :stats(info),w(width),h(height),streamline(info.video) {
         DX(CreateDXGIFactory2(0,IID_PPV_ARGS(&factory)));
         for(UINT i=0;factory->EnumAdapterByGpuPreference(i,DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
                 IID_PPV_ARGS(&adapter))==S_OK;++i) {
@@ -132,52 +143,42 @@ struct Renderer::Impl {
         if(!device) throw std::runtime_error("Impulse Bank requires a DirectX 12 GPU with DXR 1.1.");
         loading(hwnd,22);
         D3D12_COMMAND_QUEUE_DESC q{};
-        DX(device->CreateCommandQueue(&q,IID_PPV_ARGS(&queue)));
+        streamline.attach(device.Get(),factory.Get(),device->GetAdapterLuid());
+        DX(streamline.queueDevice(device.Get())->CreateCommandQueue(&q,IID_PPV_ARGS(&queue)));
         DX(queue->GetTimestampFrequency(&frequency));
         D3D12_QUERY_HEAP_DESC query{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,2,0};
         DX(device->CreateQueryHeap(&query,IID_PPV_ARGS(&queries)));
         BOOL tearing=FALSE;
         factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,&tearing,sizeof(tearing));
         flags=tearing?DXGI_PRESENT_ALLOW_TEARING:0;
-        DXGI_SWAP_CHAIN_DESC1 desc{};
-        desc.Width=w; desc.Height=h; desc.BufferCount=frames;
-        desc.Format=colorFormat; desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        desc.SampleDesc.Count=1; desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
-        desc.Flags=tearing?DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING:0;
-        ComPtr<IDXGISwapChain1> sc;
-        DX(factory->CreateSwapChainForHwnd(queue.Get(),hwnd,&desc,nullptr,nullptr,&sc));
-        DX(sc.As(&swap));
-        factory->MakeWindowAssociation(hwnd,DXGI_MWA_NO_ALT_ENTER);
+        window=hwnd;
         DX(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)));
         event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
         for(int i=0;i<frames;i++) {
             auto& b=buffers[i];
-            DX(swap->GetBuffer(i,IID_PPV_ARGS(&b.target)));
             DX(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&b.commands)));
             b.memory=buffer(8*1024*1024,uploadHeap);
             DX(b.memory->Map(0,nullptr,(void**)&b.mapped));
             b.times=buffer(16,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
         }
         DX(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,buffers[0].commands.Get(),nullptr,IID_PPV_ARGS(&cmd)));
-        rtv=heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV,frames+1);
+        rtv=heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV,frames+4);
         dsv=heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV,2);
-        srv=heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,6);
-        for(int i=0;i<frames;i++) device->CreateRenderTargetView(buffers[i].target.Get(),nullptr,handle(rtv,i));
-        hdr=texture(w,h,hdrFormat,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,readState);
-        device->CreateRenderTargetView(hdr.Get(),nullptr,handle(rtv,frames));
-        device->CreateShaderResourceView(hdr.Get(),nullptr,handle(srv,1));
-        depth=makeDepth(w,h,0);
+        srv=heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,12);
         shadow=makeDepth(shadowSize,shadowSize,1);
         D3D12_SHADER_RESOURCE_VIEW_DESC s{};
         s.Format=DXGI_FORMAT_R32_FLOAT; s.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
         s.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         s.Texture2D.MipLevels=1;
-        device->CreateShaderResourceView(shadow.Get(),&s,handle(srv,0));
+        // Build both scene tables directly. A shader-visible heap cannot be
+        // the source of a CPU descriptor copy. Only t3 varies by output path.
+        for(int base : {0,6})device->CreateShaderResourceView(shadow.Get(),&s,handle(srv,base));
         loading(hwnd,38);
         atlas=upload(font,2);
         art[0]=upload(loadArt(L"art/01-kinetic-catch-arena.png"),3);
         art[1]=upload(loadArt(L"art/02-railgun-pebble-discharge.png"),4);
         art[2]=upload(loadArt(L"art/03-proving-ground-vista.png"),5);
+        targets(video);
         loading(hwnd,62);
         pipelines();
         loading(hwnd,87);
@@ -209,7 +210,58 @@ struct Renderer::Impl {
         cpu->Unmap(0,nullptr);
         stats.synced=true;
     }
-    ~Impl() { if(event) CloseHandle(event); }
+    ~Impl() {
+        streamline.releaseTargets();
+        if(event)CloseHandle(event);
+    }
+    void createSwap(bool generation) {
+        // Avoid the Frame Generation copy and extra queue in competitive mode.
+        // All previous back buffers have left the GPU before this point.
+        for(auto& b:buffers) { b.target.Reset();b.ready=0; }
+        swap.Reset();
+        streamline.generationPlugin(generation);
+        generationLoaded=generation&&stats.video.maxMultiplier>1;
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Width=w; desc.Height=h; desc.BufferCount=frames;
+        desc.Format=colorFormat; desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.SampleDesc.Count=1; desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        desc.Flags=flags?DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING:0;
+        ComPtr<IDXGISwapChain1> sc;
+        DX(streamline.swapFactory(factory.Get())->CreateSwapChainForHwnd(queue.Get(),window,&desc,nullptr,nullptr,&sc));
+        DX(sc.As(&swap));
+        factory->MakeWindowAssociation(window,DXGI_MWA_NO_ALT_ENTER);
+        for(int i=0;i<frames;i++) {
+            DX(swap->GetBuffer(i,IID_PPV_ARGS(&buffers[i].target)));
+            device->CreateRenderTargetView(buffers[i].target.Get(),nullptr,handle(rtv,i));
+        }
+    }
+    void targets(VideoSettings video) {
+        // Called during initialization or at a GPU idle point in a menu.
+        streamline.releaseTargets();
+        bool fg=video.multiplier>1&&stats.video.maxMultiplier>1;
+        if(!swap||generationLoaded!=fg)createSwap(fg);
+        streamline.configure(video,w,h);
+        history.invalidate();
+        rw=stats.video.renderWidth;rh=stats.video.renderHeight;
+        depth=makeDepth(rw,rh,0);
+        depthReadable=false;
+        auto rt=[&](Resource& out,UINT slot,int width,int height,DXGI_FORMAT format,D3D12_RESOURCE_STATES state) {
+            out=texture(width,height,format,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,state);
+            device->CreateRenderTargetView(out.Get(),nullptr,handle(rtv,slot));
+        };
+        rt(hdr,frames,rw,rh,hdrFormat,readState);
+        rt(vectors,frames+1,rw,rh,DXGI_FORMAT_R16G16_FLOAT,computeRead);
+        device->CreateShaderResourceView(hdr.Get(),nullptr,handle(srv,1));
+        resolved.Reset();hudless.Reset();overlay.Reset();
+        if(stats.video.active.upscale!=Upscale::Native) {
+            resolved=texture(w,h,hdrFormat,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,readState);
+        }
+        device->CreateShaderResourceView(resolved?resolved.Get():hdr.Get(),nullptr,handle(srv,7));
+        if(stats.video.active.multiplier>1) {
+            rt(hudless,frames+2,w,h,colorFormat,computeRead);
+            rt(overlay,frames+3,w,h,colorFormat,computeRead);
+        }
+    }
     void submit() {
         DX(cmd->Close());
         ID3D12CommandList* list=cmd.Get();
@@ -288,11 +340,11 @@ struct Renderer::Impl {
         src.PlacedFootprint.Footprint={colorFormat,UINT(pixels.w),UINT(pixels.h),1,UINT(pitch)};
         cmd->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
         barrier(result,D3D12_RESOURCE_STATE_COPY_DEST,readState);
-        device->CreateShaderResourceView(result.Get(),nullptr,handle(srv,slot));
+        for(int base : {0,6})device->CreateShaderResourceView(result.Get(),nullptr,handle(srv,base+slot));
         staging.push_back(temp);
         return result;
     }
-    enum Pass { Surface, Shadow, Alpha, Gun, Sky, Post, UI, Debris, Dust };
+    enum Pass { DepthOnly, Surface, Shadow, Alpha, Gun, Sky, Post, UI, Debris, Dust };
     PSO pass(Pass type,const char* vs,const char* ps) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature=root.Get();
@@ -325,22 +377,33 @@ struct Renderer::Impl {
         b.DestBlend=D3D12_BLEND_INV_SRC_ALPHA;
         b.BlendOp=b.BlendOpAlpha=D3D12_BLEND_OP_ADD;
         b.SrcBlendAlpha=D3D12_BLEND_ONE; b.DestBlendAlpha=D3D12_BLEND_INV_SRC_ALPHA;
-        if(type!=Shadow) {
+        if(type!=Shadow&&type!=DepthOnly) {
             d.NumRenderTargets=1;
             d.RTVFormats[0]=(type==Post||type==UI)?colorFormat:hdrFormat;
+            if(type!=Post&&type!=UI) {
+                d.NumRenderTargets=2;
+                d.RTVFormats[1]=DXGI_FORMAT_R16G16_FLOAT;
+                d.BlendState.IndependentBlendEnable=TRUE;
+                auto& motion=d.BlendState.RenderTarget[1];
+                motion=b;motion.BlendEnable=FALSE;
+                motion.RenderTargetWriteMask=(type==Alpha||type==Dust)?0:3;
+            }
         }
-        if(type!=Post&&type!=UI&&type!=Sky) {
+        if(type!=Post&&type!=UI) {
+            const bool visible=type==Surface||type==Gun||type==Sky;
             d.DSVFormat=DXGI_FORMAT_D32_FLOAT;
             d.DepthStencilState.DepthEnable=TRUE;
-            d.DepthStencilState.DepthFunc=D3D12_COMPARISON_FUNC_LESS_EQUAL;
-            d.DepthStencilState.DepthWriteMask=b.BlendEnable?D3D12_DEPTH_WRITE_MASK_ZERO:D3D12_DEPTH_WRITE_MASK_ALL;
+            d.DepthStencilState.DepthFunc=visible?D3D12_COMPARISON_FUNC_EQUAL:D3D12_COMPARISON_FUNC_LESS_EQUAL;
+            d.DepthStencilState.DepthWriteMask=(visible||b.BlendEnable)?D3D12_DEPTH_WRITE_MASK_ZERO:D3D12_DEPTH_WRITE_MASK_ALL;
         }
         PSO result;
         check(device->CreateGraphicsPipelineState(&d,IID_PPV_ARGS(&result)),vs);
         return result;
     }
     void pipelines() {
-        D3D12_ROOT_PARAMETER params[7]{};
+        D3D12_ROOT_PARAMETER params[8]{};
+        params[7].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[7].Descriptor.ShaderRegister=9;
         params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[1].ParameterType=params[2].ParameterType=params[5].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
         params[2].Descriptor.ShaderRegister=1;
@@ -356,10 +419,12 @@ struct Renderer::Impl {
         samp.AddressU=samp.AddressV=samp.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         samp.ComparisonFunc=D3D12_COMPARISON_FUNC_ALWAYS;
         samp.MaxLOD=FLT_MAX;
-        D3D12_ROOT_SIGNATURE_DESC r{7,params,1,&samp,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+        D3D12_ROOT_SIGNATURE_DESC r{8,params,1,&samp,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
         ComPtr<ID3DBlob> code,msg;
         DX(D3D12SerializeRootSignature(&r,D3D_ROOT_SIGNATURE_VERSION_1,&code,&msg));
         DX(device->CreateRootSignature(0,code->GetBufferPointer(),code->GetBufferSize(),IID_PPV_ARGS(&root)));
+        // Identical vertex bytecode keeps jitter and near-hand depth bit-exact.
+        prepass=pass(DepthOnly,"worldVS",nullptr);
         opaque=pass(Surface,"worldVS","surfacePS");
         shadowPass=pass(Shadow,"shadowVS",nullptr);
         transparent=pass(Alpha,"worldVS","surfacePS");
@@ -421,6 +486,11 @@ struct Renderer::Impl {
     }
     void draw(Frame f,const Batch& world,const Batch& dynamic,const Batch& alpha,const Batch& arm,
               const Overlay& ui,const std::string& capture) {
+        streamline.submitStart();
+        streamline.enableGeneration(!ui.cover);
+        const bool fg=!ui.cover&&stats.video.active.multiplier>1;
+        bool reconstructed=false;
+        if(ui.cover)history.invalidate();
         UINT idx=swap->GetCurrentBackBufferIndex();
         BufferedFrame& b=buffers[idx];
         sync(b.ready);
@@ -446,16 +516,23 @@ struct Renderer::Impl {
         auto dest=handle(rtv,idx);
         auto base=b.memory->GetGPUVirtualAddress();
         if(!ui.cover) {
+            constexpr UINT instancesOffset=512, descOffset=instancesOffset+capacity*sizeof(Instance);
+            constexpr UINT previousOffset=descOffset+capacity*sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+            static_assert(previousOffset+capacity*sizeof(temporal::Transform)<=6*1024*1024);
+            auto previous=reinterpret_cast<temporal::Transform*>(b.mapped+previousOffset);
             auto& v=f.view;
+            auto motion=history.advance(v,rw,rh,w,h,resolved!=nullptr,false,world,dynamic,alpha,arm,
+                                        previous,f.breaks,capacity,fg);
+            cmd->SetGraphicsRootShaderResourceView(7,base+previousOffset);
             float t=tanf(v.fov/2);
             Constants c{v.eye,f.time,v.right,t*v.aspect,v.up,t,v.dir,f.kick,
                 f.point,f.flash,f.radiance,0.f,float(w),float(h),1.f/w,1.f/h};
             memcpy(c.breaks,f.breaks,sizeof(c.breaks));
+            c.temporal=motion.gpu;
             memcpy(b.mapped,&c,sizeof(c));
             cmd->SetGraphicsRootConstantBufferView(0,base);
             cmd->IASetVertexBuffers(0,1,&vb);
             static_assert(sizeof(Instance)==64);
-            constexpr UINT instancesOffset=256, descOffset=instancesOffset+capacity*sizeof(Instance);
             auto objects=reinterpret_cast<Instance*>(b.mapped+instancesOffset);
             auto descriptors=reinterpret_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(b.mapped+descOffset);
             cmd->SetGraphicsRootShaderResourceView(1,base+instancesOffset);
@@ -481,7 +558,9 @@ struct Renderer::Impl {
                     n+=UINT(g.size());
                 }
             };
-            pack(world,true);pack(dynamic,true);pack(alpha,false);pack(arm,false);
+            pack(world,true);pack(dynamic,true);pack(alpha,false);
+            const UINT armFirst=n;
+            pack(arm,false);
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
             build.Inputs=topInputs(numRT);
             build.Inputs.InstanceDescs=base+descOffset;
@@ -519,11 +598,18 @@ struct Renderer::Impl {
             drawGroup(world,0);drawGroup(dynamic,0);
             barrier(shadow,depthWrite,readState);
             barrier(hdr,readState,targetState);
-            viewport(w,h);
-            cmd->OMSetRenderTargets(1,&scene,FALSE,nullptr);
-            cmd->SetPipelineState(sky.Get());cmd->DrawInstanced(3,1,0,0);
-            cmd->OMSetRenderTargets(1,&scene,FALSE,&mainZ);
+            barrier(vectors,computeRead,targetState);
+            if(depthReadable)barrier(depth,computeRead,depthWrite);
+            viewport(rw,rh);
+            // Resolve visibility before tracing diffuse and glossy rays. The
+            // hand also occludes the surfaces behind it, even at native 4K.
+            cmd->OMSetRenderTargets(0,nullptr,FALSE,&mainZ);
             cmd->ClearDepthStencilView(mainZ,D3D12_CLEAR_FLAG_DEPTH,1,0,0,nullptr);
+            cmd->SetPipelineState(prepass.Get());
+            first=armFirst;drawGroup(arm,2);
+            first=0;drawGroup(world,0);drawGroup(dynamic,0);
+            cmd->OMSetRenderTargets(2,&scene,TRUE,&mainZ);
+            cmd->SetPipelineState(sky.Get());cmd->DrawInstanced(3,1,0,0);
             cmd->SetPipelineState(opaque.Get());first=0;
             drawGroup(world,0);drawGroup(dynamic,0);
             if(shattered) {
@@ -532,19 +618,46 @@ struct Renderer::Impl {
             }
             cmd->SetPipelineState(transparent.Get());drawGroup(alpha,1);
             cmd->SetPipelineState(dust.Get());cmd->DrawInstanced(6,4096,0,0);
-            cmd->ClearDepthStencilView(mainZ,D3D12_CLEAR_FLAG_DEPTH,1,0,0,nullptr);
             cmd->SetPipelineState(weapon.Get());drawGroup(arm,2);
-            barrier(hdr,targetState,readState);
+            cmd->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
+            barrier(vectors,targetState,computeRead);
+            barrier(depth,depthWrite,computeRead);
+            depthReadable=true;
+            barrier(hdr,targetState,computeRead);
+            if(resolved)barrier(resolved,readState,uavState);
+            reconstructed=streamline.scene(cmd.Get(),v,motion,hdr.Get(),depth.Get(),vectors.Get(),resolved.Get());
+            if(resolved)barrier(resolved,uavState,readState);
+            barrier(hdr,computeRead,readState);
+            // Streamline owns compute bindings during reconstruction. Rebind
+            // graphics state explicitly, then tone-map at presentation size.
+            cmd->SetDescriptorHeaps(1,hps);
+            cmd->SetGraphicsRootSignature(root.Get());
+            cmd->SetGraphicsRootConstantBufferView(0,base);
+            auto table=srv->GetGPUDescriptorHandleForHeapStart();
+            if(reconstructed)table.ptr+=6*device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            cmd->SetGraphicsRootDescriptorTable(3,table);
+            cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         }
-        barrier(b.target,D3D12_RESOURCE_STATE_PRESENT,targetState);
         viewport(w,h);
-        cmd->OMSetRenderTargets(1,&dest,FALSE,nullptr);
+        if(fg)barrier(hudless,computeRead,targetState);
+        else barrier(b.target,D3D12_RESOURCE_STATE_PRESENT,targetState);
+        auto output=fg?handle(rtv,frames+2):dest;
+        cmd->OMSetRenderTargets(1,&output,FALSE,nullptr);
         if(!ui.cover) {
             cmd->SetPipelineState(film.Get());cmd->DrawInstanced(3,1,0,0);
         } else {
             const float black[4]={0,0,0,1};cmd->ClearRenderTargetView(dest,black,0,nullptr);
         }
-        if(!ui.vertices.empty()) {
+        if(fg) {
+            barrier(hudless,targetState,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            barrier(b.target,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST);
+            cmd->CopyResource(b.target.Get(),hudless.Get());
+            barrier(b.target,D3D12_RESOURCE_STATE_COPY_DEST,targetState);
+            barrier(hudless,D3D12_RESOURCE_STATE_COPY_SOURCE,computeRead);
+            cmd->OMSetRenderTargets(1,&dest,FALSE,nullptr);
+        }
+        auto drawHud=[&] {
+            if(ui.vertices.empty())return;
             UINT bytes=UINT(ui.vertices.size()*sizeof(UiVertex));
             if(bytes>2*1024*1024)throw std::runtime_error("Exceeded UI budget");
             constexpr UINT offset=6*1024*1024;
@@ -553,6 +666,17 @@ struct Renderer::Impl {
             cmd->IASetVertexBuffers(0,1,&v);
             cmd->SetPipelineState(hud.Get());
             cmd->DrawInstanced(UINT(ui.vertices.size()),1,0,0);
+        };
+        drawHud();
+        if(fg) {
+            auto alphaTarget=handle(rtv,frames+3);
+            barrier(overlay,computeRead,targetState);
+            cmd->OMSetRenderTargets(1,&alphaTarget,FALSE,nullptr);
+            const float clear[4]{};
+            cmd->ClearRenderTargetView(alphaTarget,clear,0,nullptr);
+            drawHud(); // source-over on transparent black yields premultiplied RGBA
+            barrier(overlay,targetState,computeRead);
+            streamline.hudless(cmd.Get(),hudless.Get(),overlay.Get());
         }
         Resource back;
         int pitch=(w*4+255)&~255;
@@ -567,15 +691,30 @@ struct Renderer::Impl {
         cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
         cmd->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,2,b.times.Get(),0);
         submit();
+        streamline.presentStart();
         DX(swap->Present(0,flags));
+        streamline.presentEnd();
         b.ready=++serial;
         DX(queue->Signal(fence.Get(),serial));
         if(back) { sync(serial);saveImage(capture,back,w,h,pitch); }
+        if(!ui.cover&&resolved&&!reconstructed) {
+            auto error=stats.video.message;
+            auto fallback=stats.video.active;fallback.upscale=Upscale::Native;fallback.multiplier=1;
+            idle();targets(fallback);
+            stats.video.message=error.empty()?"DLSS unavailable. Using native rendering.":error;
+        }
     }
 };
-Renderer::Renderer(HWND hwnd,int width,int height,const PixelData& atlas,FragmentPool& pool) {
-    p=std::make_unique<Impl>(hwnd,width,height,atlas,stats,pool);
+Renderer::Renderer(HWND hwnd,int width,int height,const PixelData& atlas,FragmentPool& pool,VideoSettings settings) {
+    p=std::make_unique<Impl>(hwnd,width,height,atlas,stats,pool,settings);
 }
+void Renderer::settings(VideoSettings desired) {
+    if(desired==stats.video.active)return;
+    p->idle();p->targets(desired);
+}
+void Renderer::begin(bool capped){p->streamline.begin(capped);}
+void Renderer::message(UINT id){p->streamline.message(id);}
+void Renderer::resetHistory(){p->history.invalidate();}
 Renderer::~Renderer(){ if(p)try { p->idle(); } catch(...){} }
 void Renderer::draw(Frame frame,const Batch& world,const Batch& dynamic,const Batch& alpha,
                     const Batch& arm,const Overlay& ui,const std::string& capture) {

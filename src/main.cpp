@@ -39,6 +39,10 @@ void loading(HWND window,int percent) {
     std::wstring label=std::wstring(percent<62?L"LOADING ARENA":L"PREPARING PIPELINES")+L"     /     "+std::to_wstring(percent)+L"%";
     SetTextColor(dc,RGB(189,198,202));
     TextOutW(dc,x,y+26,label.c_str(),int(label.size()));
+#ifdef IB_STREAMLINE
+    const wchar_t* credit=L"NVIDIA DLSS    /    NVIDIA Reflex";
+    TextOutW(dc,x,y+62,credit,int(wcslen(credit)));
+#endif
     ReleaseDC(window,dc);
 }
 struct Controls {
@@ -168,8 +172,8 @@ struct Client {
     int width,height;
     bool automated;
     double accumulator{};
-    Client(HWND window,int w,int h,bool automated):
-        hwnd(window),hud(w,h),gpu(hwnd,w,h,hud.atlas,game.fragments),width(w),height(h),automated(automated) {
+    Client(HWND window,int w,int h,bool automated,VideoSettings video):
+        hwnd(window),hud(w,h),gpu(hwnd,w,h,hud.atlas,game.fragments,video),width(w),height(h),automated(automated) {
         hud.atlas.rgba.clear();hud.atlas.rgba.shrink_to_fit();
     }
     void show(Screen screen) {
@@ -181,6 +185,7 @@ struct Client {
     void start(Screen screen,bool checkpoint=false) {
         if(checkpoint)game.retry();else game.restart();
         stage.reset(game.s);
+        gpu.resetHistory();
         audio.reset();
         show(screen);
     }
@@ -201,10 +206,15 @@ struct Client {
         input.lostFocus=false;
         if((!input.focused||lostFocus)&&(screen==Play||screen==Demo)) {show(screen==Play?Pause:Title);return;}
         if(!input.focused)return;
+        if(key[VK_F2]&&(screen==Play||screen==Title||screen==Pause||screen==Graphics)) {
+            if(screen==Graphics)show(parent);
+            else { parent=screen==Play?Pause:screen;show(Graphics); }
+            return;
+        }
         if(key[VK_ESCAPE]) {
             if(screen==Play)show(Pause);
             else if(screen==Pause)show(Play);
-            else if(screen==Guide)show(parent);
+            else if(screen==Guide||screen==Graphics)show(parent);
             else if(screen==Title)input.quit=true;
             else show(Title);
             return;
@@ -221,19 +231,33 @@ struct Client {
             pending.grab|=key[VK_RBUTTON];pending.vent|=key['Q'];
             return;
         }
-        int rows=screen==Guide?1:screen==Won?2:4;
+        int rows=screen==Guide?1:screen==Won?2:screen==Graphics?4:5;
         int hover=hud.hover(float(input.x),float(input.y),screen);
         if(input.moved&&hover>=0)ui.selected=hover;
         if(key[VK_UP]||key['W'])ui.selected=(ui.selected+rows-1)%rows;
         if(key[VK_DOWN]||key['S'])ui.selected=(ui.selected+1)%rows;
         if(key[VK_LBUTTON]&&hover>=0)ui.selected=hover;
-        else if(!key[VK_RETURN]&&!key[VK_SPACE])return;
+        else if(!key[VK_RETURN]&&!key[VK_SPACE]&&
+                !(screen==Graphics&&ui.selected<3&&(key[VK_LEFT]||key[VK_RIGHT])))return;
+        if(screen==Graphics) {
+            if(ui.selected==3){show(parent);return;}
+            auto& v=gpu.stats.video;
+            auto desired=v.active;
+            auto cycle=[&](int i,int n){return (i+(key[VK_LEFT]?n-1:1))%n;};
+            if(ui.selected==0&&v.dlssAvailable)desired.upscale=Upscale(cycle(int(desired.upscale),3));
+            if(ui.selected==1&&v.reflexAvailable) {
+                int min=desired.multiplier>1?1:0;
+                desired.reflex=Reflex(min+cycle(int(desired.reflex)-min,3-min));
+            }
+            if(ui.selected==2&&v.maxMultiplier>1)desired.multiplier=1+cycle(desired.multiplier-1,v.maxMultiplier);
+            gpu.settings(desired);return;
+        }
         if(screen==Guide)show(parent);
         else if(screen==Won) {
             if(ui.selected==0)start(Play);else show(Title);
-        } else if(ui.selected==1) {parent=screen;show(Guide);}
+        } else if(ui.selected==1||ui.selected==3) {parent=screen;show(ui.selected==1?Guide:Graphics);}
         else if(screen==Title) {
-            if(ui.selected==3)input.quit=true;
+            if(ui.selected==4)input.quit=true;
             else start(ui.selected==0?Play:Demo);
         } else if(screen==Pause) {
             if(ui.selected==2)start(Play);
@@ -241,6 +265,7 @@ struct Client {
         }
     }
     void render(float elapsed,const std::string& capture={}) {
+        if(automated)gpu.begin(false);
         bool play=ui.screen==Play||ui.screen==Demo;
         if(play) {
             accumulator+=elapsed;
@@ -251,6 +276,7 @@ struct Client {
                 accumulator-=dt;
                 if(game.s.tick<previous) {
                     stage.reset(game.s);
+                    gpu.resetHistory();
                     pending.yaw=game.s.player.yaw;
                     pending.pitch=game.s.player.pitch;
                     audio.reset();
@@ -270,8 +296,10 @@ struct Client {
         timeBeginPeriod(1);
         auto previous=Clock::now();
         while(!input.quit) {
+            gpu.begin(!ui.uncapped && (ui.screen==Play||ui.screen==Demo));
             MSG msg;
             while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
+                gpu.message(msg.message);
                 if(msg.message==WM_QUIT)input.quit=true;
                 TranslateMessage(&msg);DispatchMessageW(&msg);
             }
@@ -285,7 +313,7 @@ struct Client {
             render(elapsed);
             if(!input.focused)Sleep(80);
             else if(ui.screen!=Play && ui.screen!=Demo)Sleep(13);
-            else if(!ui.uncapped) {
+            else if(!ui.uncapped&&!gpu.stats.video.pacing) {
                 // Wait before polling the next input sample, never after it.
                 const auto deadline=now+std::chrono::microseconds(6944);
                 auto remain=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-Clock::now()).count();
@@ -346,13 +374,13 @@ struct Client {
             <<"Restart input to GPU fence (ms) "<<ms<<"\n";
         require(ms<150,"Restart took 150 ms or more");
     }
-    void verify(bool capture,double bootMs) {
+    void verify(bool capture,double bootMs,VideoSettings requested,bool visible,bool requireReflex) {
         ui.muted=true;
         const auto reference=fractureSites();
         if(!gpu.stats.synced||memcmp(reference.data(),game.fragments.data(),sizeof(reference)))
             throw std::runtime_error("GPU sites do not match the fixed-step CPU replay reference");
         if(capture) {
-            for(auto screen:{Title,Guide,Pause}) {
+            for(auto screen:{Title,Guide,Pause,Graphics}) {
                 show(screen);
                 render(0,"screen-"+std::to_string(int(screen))+".bmp");
             }
@@ -362,6 +390,16 @@ struct Client {
         int fractures=0;
         auto start=Clock::now(),last=start;
         for(int tick=1;tick<=4800&&!game.s.won;tick++) {
+            if(visible) {
+                gpu.begin(false);
+                MSG msg;
+                while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
+                    gpu.message(msg.message);
+                    TranslateMessage(&msg);DispatchMessageW(&msg);
+                    if(msg.message==WM_QUIT||input.quit||input.pressed[VK_ESCAPE])
+                        throw std::runtime_error("Benchmark cancelled");
+                }
+            }
             bool save=capture&&(tick==1||tick==143||tick==175||tick==248||tick==285||tick==425||
                 tick==576||tick==655||tick==1000||tick==1250||tick==1450||tick==1610);
             render(dt,save?"tick-"+std::to_string(tick)+".bmp":"");
@@ -388,9 +426,29 @@ struct Client {
         double p99gpu=p99(gpuTimes),p99wall=p99(frameTimes);
         bool meets=p99gpu<=9.5&&p99wall<=9.5&&gpu.stats.peakMiB>0&&gpu.stats.peakMiB<=11200000000./1048576.
                    &&game.s.tick/total>=120 && bootMs<12000;
+        auto& v=gpu.stats.video;
+        auto mode=v.active.upscale;
+        bool srMatch=requested.upscale==mode && (mode==Upscale::Native||v.evaluations==game.s.tick);
+        bool fgMatch=requested.multiplier==v.active.multiplier && (requested.multiplier==1||
+                     (v.fgFrames==game.s.tick&&v.presentations>=.95*requested.multiplier*v.fgFrames&&v.lastFgStatus==0));
+        bool reflexMatch=v.reflexAvailable?(v.active.reflex==requested.reflex&&v.sleeps>=game.s.tick&&v.markers>=game.s.tick*6)
+                                          :!requireReflex;
+        if(requested.multiplier>1)meets=meets&&v.presentations/total>=240;
         std::ofstream out(capture?"capture.txt":"benchmark.txt");
         out<<std::fixed<<std::setprecision(3)
-            <<"Impulse Bank  /  "<<gpu.stats.adapter<<"  /  "<<width<<" x "<<height<<" native\n"
+            <<"Impulse Bank  /  "<<gpu.stats.adapter<<"  /  "<<width<<" x "<<height<<"\n"
+            <<"Render source          "<<v.renderWidth<<" x "<<v.renderHeight<<"\n"
+            <<"Super resolution       "<<(mode==Upscale::Native?"Native":mode==Upscale::Quality?"DLSS Quality K":"DLSS Balanced K")<<"\n"
+            <<"DLSS evaluations       "<<v.evaluations<<" (history resets "<<v.resets<<")\n"
+            <<"NVIDIA Reflex          "<<(!v.reflexAvailable?"Unavailable":v.active.reflex==Reflex::Boost?"On + Boost":v.active.reflex==Reflex::On?"On":"Off")<<"\n"
+            <<"Reflex sleeps/markers  "<<v.sleeps<<" / "<<v.markers<<"\n"
+            <<"Camera submissions     "<<v.cameras<<"\n"
+            <<"Sim to GPU end (ms)    "<<(v.pcLatencyMs>0?std::to_string(v.pcLatencyMs):"Unavailable")<<"\n"
+            <<"Frame generation       "<<v.active.multiplier<<"x (max "<<v.maxMultiplier<<"x, status "<<v.lastFgStatus<<")\n"
+            <<"FG presents / renders  "<<v.presentations<<" / "<<v.fgFrames<<"\n"
+            <<"FG presents per second "<<v.presentations/total<<"\n"
+            <<"SDK status             "<<(v.message.empty()?"OK":v.message)<<"\n"
+            <<"Requested mode check   "<<(srMatch&&fgMatch&&reflexMatch?"PASS":"FAIL")<<"\n"
             <<"DXR inline diffuse bounce + glossy reflections, 120 Hz fixed-step replay\n"
             <<"Startup to ready (ms)   "<<bootMs<<"\n"
             <<"Frames                 "<<game.s.tick<<"\n"
@@ -402,9 +460,10 @@ struct Client {
             <<"Wall p99 (ms)          "<<p99wall<<"\n"
             <<"Peak local MiB sampled "<<gpu.stats.peakMiB<<"\n"
             <<"Render budget check    "<<(capture?"not timed":(meets?"PASS":"FAIL"))<<"\n"
-            <<"Hidden swap chain, one frame per physics tick, audio output muted.\n"
+            <<(visible?"Visible":"Hidden")<<" swap chain, one frame per physics tick, audio output muted.\n"
             <<"No monitor scanout, input latency or human listening measurement.\n";
         if(!out)throw std::runtime_error("Cannot write benchmark report beside the executable");
+        if(!srMatch||!fgMatch||!reflexMatch)throw std::runtime_error("Requested graphics path was not active. See report");
         if(!capture&&!meets)throw std::runtime_error("Render budget exceeded. See benchmark.txt");
     }
 };
@@ -413,7 +472,17 @@ int launch(HINSTANCE instance,const std::string& args) {
     bool capture=args.find("--capture")!=std::string::npos;
     bool checkControls=args.find("--check-controls")!=std::string::npos;
     bool automated=capture||checkControls||args.find("--benchmark")!=std::string::npos;
+    bool visible=automated&&!checkControls&&args.find("--visible")!=std::string::npos;
     bool windowed=args.find("--windowed")!=std::string::npos;
+    bool fourK=args.find("--4k")!=std::string::npos;
+    VideoSettings video;
+    if(args.find("--dlss-quality")!=std::string::npos)video.upscale=Upscale::Quality;
+    if(args.find("--dlss-balanced")!=std::string::npos)video.upscale=Upscale::Balanced;
+    if(args.find("--reflex-off")!=std::string::npos)video.reflex=Reflex::Off;
+    if(args.find("--reflex-boost")!=std::string::npos)video.reflex=Reflex::Boost;
+    if(args.find("--fg-2x")!=std::string::npos)video.multiplier=2;
+    if(args.find("--fg-3x")!=std::string::npos)video.multiplier=3;
+    if(video.multiplier>1&&video.reflex==Reflex::Off)video.reflex=Reflex::On;
     SetProcessDPIAware();
     wchar_t exe[32768];
     GetModuleFileNameW(nullptr,exe,32768);
@@ -426,18 +495,20 @@ int launch(HINSTANCE instance,const std::string& args) {
     DWORD style=windowed?WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX:WS_POPUP;
     int w=automated?(capture?1600:2560):windowed?1280:GetSystemMetrics(SM_CXSCREEN);
     int h=automated?(capture?900:1440):windowed?720:GetSystemMetrics(SM_CYSCREEN);
+    if(fourK&&automated){ w=3840;h=2160; }
     RECT bounds{0,0,w,h}; AdjustWindowRect(&bounds,style,FALSE);
     auto hwnd=CreateWindowW(cls.lpszClassName,L"Impulse Bank",style,windowed?CW_USEDEFAULT:0,0,
         bounds.right-bounds.left,bounds.bottom-bounds.top,nullptr,nullptr,instance,nullptr);
     if(!hwnd)throw std::runtime_error("Could not create game window");
-    if(!automated) {
+    if(!automated||visible) {
         ShowWindow(hwnd,SW_SHOW);UpdateWindow(hwnd);
         loading(hwnd,5);
     }
     {
-        auto client=std::make_unique<Client>(hwnd,w,h,automated);
+        auto client=std::make_unique<Client>(hwnd,w,h,automated,video);
         if(checkControls)client->verifyControls();
-        else if(automated)client->verify(capture,std::chrono::duration<double,std::milli>(Clock::now()-t).count());
+        else if(automated)client->verify(capture,std::chrono::duration<double,std::milli>(Clock::now()-t).count(),
+            video,visible,args.find("--reflex-")!=std::string::npos);
         else client->run();
     }
     DestroyWindow(hwnd);

@@ -2,7 +2,7 @@
 #include "render.hpp"
 
 namespace ib {
-enum class Screen { Title, Play, Demo, Pause, Guide, Won };
+enum class Screen { Title, Play, Demo, Pause, Guide, Won, Graphics };
 struct Interface {
     Screen screen=Screen::Title;
     int selected{};
@@ -21,7 +21,8 @@ class Hud {
     void line(float x,float y,float a,float b,float thickness,uint32_t color);
     float text(const std::string& str,float x,float y,float height,uint32_t color,
                int font=0,float spacing=0,bool center=false,float skew=0);
-    void menu(const Game&,const Interface&);
+    void menu(const Game&,const Interface&,const Stats&);
+    void graphics(const Interface&,const Stats&);
     void inGame(const Game&,const Interface&,const Stats&,const std::vector<Fx>&);
 public:
     PixelData atlas;

@@ -9,6 +9,13 @@ cbuffer Frame : register(b0) {
     float3 radiance; float pad;
     float4 size;
     Rupture ruptures[4];
+    // Same order as temporal::Constants. Jitter is a translation in NDC.
+    float3 previousEye; float previousTanX;
+    float3 previousRight; float previousTanY;
+    float3 previousUp; uint staticCount;
+    float3 previousDir; uint temporalActive;
+    float2 jitterNdc; float2 invRenderSize;
+    float4 previousAges;
 };
 cbuffer Draw : register(b1) { uint first; uint mode; };
 struct Obj {
@@ -18,6 +25,8 @@ struct Obj {
     float3 z; float alpha;
 };
 StructuredBuffer<Obj> objects : register(t0);
+struct Transform { float3 center,x,y,z; };
+StructuredBuffer<Transform> previousObjects : register(t9);
 RaytracingAccelerationStructure scene : register(t1);
 Texture2D<float> sunDepth : register(t2);
 Texture2D<float4> image : register(t3);
@@ -58,7 +67,22 @@ float visibility(float3 pos) {
 float4 project(float3 pos) {
     float3 p=pos-eye;
     float depth=dot(p,dir);
-    return float4(dot(p,right)/tanX,dot(p,up)/tanY,depth-.024,depth);
+    float2 clipXY=float2(dot(p,right)/tanX,dot(p,up)/tanY);
+    return float4(clipXY+jitterNdc*depth,depth-.024,depth);
+}
+float3 previousXYW(float3 direction) {
+    return float3(dot(direction,previousRight)/previousTanX,dot(direction,previousUp)/previousTanY,
+                  dot(direction,previousDir));
+}
+float2 currentNdc(float2 screenPosition) {
+    return (screenPosition*invRenderSize-.5)*float2(2,-2)-jitterNdc;
+}
+float2 motionVector(float3 previous,float2 current) {
+    if(!temporalActive||previous.z<=.0001)return 0;
+    // DLSS consumes UV displacement from this frame to the previous one.
+    // Remove jitter before differencing and use DirectX's downward screen Y.
+    float2 delta=(previous.xy/previous.z-current)*float2(.5,-.5);
+    return clamp(delta,-1,1);
 }
 struct VOut {
     float4 clip : SV_Position;
@@ -67,6 +91,11 @@ struct VOut {
     nointerpolation float4 albedo : COLOR0;
     nointerpolation uint mat : TEXCOORD0;
     nointerpolation float glow : TEXCOORD1;
+    float3 lastXYW : TEXCOORD2;
+};
+struct Surface {
+    float4 color : SV_Target0;
+    float2 motion : SV_Target1;
 };
 struct Vertex { float3 pos : POSITION; float3 normal : NORMAL; };
 float3 worldPoint(Obj o, float3 p) { return o.center + o.x*p.x + o.y*p.y + o.z*p.z; }
@@ -75,6 +104,15 @@ VOut worldVS(Vertex v,uint i : SV_InstanceID) {
     VOut f;
     f.pos=worldPoint(o,v.pos);
     f.clip=project(f.pos);
+    // Fit the first-person model inside the player collision radius. This
+    // preserves occlusion between fingers and keeps the world's depth intact.
+    if(mode==2)f.clip.z*=.90;
+    float3 prior=f.pos;
+    if(temporalActive && first+i>=staticCount && mode!=1) {
+        Transform prev=previousObjects[first+i];
+        prior=prev.center+prev.x*v.pos.x+prev.y*v.pos.y+prev.z*v.pos.z;
+    }
+    f.lastXYW=previousXYW(prior-previousEye);
     f.normal=normalize(o.x*v.normal.x/max(.0000001,dot(o.x,o.x))+
         o.y*v.normal.y/max(.0000001,dot(o.y,o.y))+o.z*v.normal.z/max(.0000001,dot(o.z,o.z)));
     f.albedo=float4(linearColor(o.rgb),o.alpha);
@@ -117,7 +155,8 @@ float3 air(float3 color,float3 world,float3 ray,float distance,float jitter) {
     float shaft=.00024*lit*optical*(1+3*pow(saturate(dot(ray,sun)),5));
     return lerp(color,float3(.38,.47,.56),fog)+float3(1,.87,.64)*shaft;
 }
-float4 surfacePS(VOut f) : SV_Target {
+[earlydepthstencil]
+Surface surfacePS(VOut f) {
     float3 p=f.pos;
     float3 n=normalize(f.normal);
     float3 delta=eye-p;
@@ -183,27 +222,36 @@ float4 surfacePS(VOut f) : SV_Target {
         if(weapon)color+=base*.2;
     }
     if(!weapon && mode==0)color=air(color,p,-v,d,jitter);
-    return float4(color,f.albedo.a);
+    Surface s={float4(color,f.albedo.a),motionVector(f.lastXYW,currentNdc(f.clip.xy))};
+    return s;
 }
 struct Quad {float4 pos:SV_Position;float2 uv:TEXCOORD0;};
 Quad fullVS(uint id : SV_VertexID) {
     Quad q;
-    q.uv=float2((id<<1)&2,id&2);q.pos=float4(q.uv*float2(2,-2)+float2(-1,1),0,1);
+    // Sky passes the equality test only at the clear depth. Post has no DSV.
+    q.uv=float2((id<<1)&2,id&2);q.pos=float4(q.uv*float2(2,-2)+float2(-1,1),1,1);
     return q;
 }
-float4 skyPS(Quad i):SV_Target {
-    float2 p=i.uv*2-1;
-    return float4(skylight(normalize(dir+right*p.x*tanX-up*p.y*tanY)),1);
+[earlydepthstencil]
+Surface skyPS(Quad i) {
+    float2 p=currentNdc(i.pos.xy);
+    // Translation has no effect on a background at infinity.
+    float3 ray=dir+right*p.x*tanX+up*p.y*tanY;
+    Surface s={float4(skylight(normalize(ray)),1),motionVector(previousXYW(ray),p)};
+    return s;
 }
 float3 sampleHDR(float2 uv) { return image.SampleLevel(linearClamp,uv,0).rgb; }
 float4 filmPS(Quad i):SV_Target {
     float2 p=i.uv-.5;
     float2 uv=i.uv+p*.012*kick*sin(110*length(p)-time*43);
     float3 color=sampleHDR(uv);
-    float2 dx=size.zw*float2(1,0),dy=size.zw*float2(0,1);
-    float3 a=sampleHDR(uv+dx),b=sampleHDR(uv-dx),c=sampleHDR(uv+dy),d=sampleHDR(uv-dy);
-    float edge=length(max(max(a,b),max(c,d))-min(min(a,b),min(c,d)));
-    color=lerp(color,(a+b+c+d)*.25,.25*saturate(edge));
+    // Frame generation at native resolution still uses spatial antialiasing.
+    if((temporalActive&1)==0) {
+        float2 dx=size.zw*float2(1,0),dy=size.zw*float2(0,1);
+        float3 a=sampleHDR(uv+dx),b=sampleHDR(uv-dx),c=sampleHDR(uv+dy),d=sampleHDR(uv-dy);
+        float edge=length(max(max(a,b),max(c,d))-min(min(a,b),min(c,d)));
+        color=lerp(color,(a+b+c+d)*.25,.25*saturate(edge));
+    }
     float3 bloom=0;
     [unroll]for(int k=0;k<12;k++) {
         float2 offset=float2(cos(2.4*k),sin(2.4*k))*(1.4+k*k*.13);
@@ -266,7 +314,11 @@ void proxiesCS(uint index:SV_DispatchThreadID) {
 // A jittered 10 x 32 x 8 site lattice for each of four breakable pillars.
 // Intersect the six local support rays with the neighboring Voronoi bisectors.
 // The octahedral hulls approximate cells without a variable-size vertex pool.
-struct Piece { float3 pos; float hue; float4 extent0,extent1,axis; };
+struct Piece {
+    float3 pos; float hue;
+    float4 extent0,extent1,axis;
+    float3 previousPos; float previousAngle;
+};
 RWStructuredBuffer<Piece> outputPieces : register(u0);
 StructuredBuffer<Piece> pieces : register(t8);
 float3 random3(float seed) {
@@ -276,6 +328,18 @@ float3 random3(float seed) {
 }
 float3 site(int3 c,float seed) {
     return (c+random3(dot(c,float3(41,733,1619))+seed)*.75+.125)*float3(.2,.1875,.25)-float3(1,3,1);
+}
+float3 trajectory(float3 origin,float3 offset,float3 velocity,float age) {
+    float plane=origin.y-2.94;
+    float3 q=offset+origin;
+    [unroll]for(int k=0;k<4;k++) {
+        float land=(velocity.y+sqrt(max(0,velocity.y*velocity.y+42*(q.y-plane))))/21.;
+        float t=min(age,land);
+        q+=velocity*t; q.y-=10.5*t*t;
+        age-=t; velocity.xz*=.65; velocity.y=(21*t-velocity.y)*.32;
+    }
+    q.xz=clamp(q.xz,float2(-9.85,origin.z<50?34:65),float2(9.85,105));
+    return q;
 }
 [numthreads(64,1,1)]
 void fractureCS(uint index:SV_DispatchThreadID) {
@@ -297,20 +361,16 @@ void fractureCS(uint index:SV_DispatchThreadID) {
         float3 rnd=random3(i+r.seed*97);
         float3 velocity=(normalize(v)+r.dir*.2)*(5+rnd.x*18);
         velocity.y=abs(velocity.y)*.4+2+8*rnd.y;
-        float plane=r.pos.y-2.94;
-        float3 q=v+r.pos;
-        float age=r.age;
-        [unroll]for(int k=0;k<4;k++) {
-            float land=(velocity.y+sqrt(max(0,velocity.y*velocity.y+42*(q.y-plane))))/21.;
-            float t=min(age,land);
-            q+=velocity*t; q.y-=10.5*t*t;
-            age-=t; velocity.xz*=.65; velocity.y=(21*t-velocity.y)*.32;
-        }
-        q.xz=clamp(q.xz,float2(-9.85,r.pos.z<50?34:65),float2(9.85,105));
-        f.pos=q; f.hue=.17+.36*rnd.z;
+        f.pos=trajectory(r.pos,v,velocity,r.age);
+        f.hue=.17+.36*rnd.z;
         f.extent0=float4(posLimit*.8,0);
         f.extent1=float4(negLimit*.8,0);
         f.axis=float4(normalize(rnd-.5),min(r.age,3.8)*rnd.z*17);
+        if(temporalActive) {
+            float lastAge=previousAges[index/2560];
+            f.previousPos=trajectory(r.pos,v,velocity,lastAge);
+            f.previousAngle=min(lastAge,3.8)*rnd.z*17;
+        }
     }
     outputPieces[index]=f;
 }
@@ -325,7 +385,12 @@ VOut debrisVS(uint vid:SV_VertexID,uint id:SV_InstanceID) {
     uint face=vid/3;
     float3 support=lerp(-piece.extent1.xyz,piece.extent0.xyz,float3(face&1,(face>>1)&1,face>>2));
     float3 a=float3(support.x,0,0),b=float3(0,support.y,0),c=float3(0,0,support.z);
-    f.pos=piece.pos+rotate(vid%3==0?a:vid%3==1?b:c,piece.axis);
+    float3 vertex=vid%3==0?a:vid%3==1?b:c;
+    f.pos=piece.pos+rotate(vertex,piece.axis);
+    if(temporalActive) {
+        float3 prev=piece.previousPos+rotate(vertex,float4(piece.axis.xyz,piece.previousAngle));
+        f.lastXYW=previousXYW(prev-previousEye);
+    }
     f.normal=rotate(normalize(cross(b-a,c-a)),piece.axis);
     f.clip=project(f.pos);
     f.albedo=float4(piece.hue*float3(1,.95,.9),1);

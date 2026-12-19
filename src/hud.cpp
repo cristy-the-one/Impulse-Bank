@@ -8,6 +8,34 @@ constexpr int size=2048;
 constexpr uint32_t ink=0xff0a131a, white=0xfff8f6ef, amber=0xffff701e, grey=0xffb8c5c9,
     gold=0xffffd477, blue=0xff78defd;
 constexpr float menuX=138,menuY=560,menuW=480,menuH=80;
+constexpr float settingsY=340,settingsW=1014,settingsH=124,backY=892;
+const char* resolutionMode(Upscale mode) {
+    switch(mode) {
+        case Upscale::Quality:return "Quality";
+        case Upscale::Balanced:return "Balanced";
+        default:return "Native";
+    }
+}
+const char* reflexMode(Reflex mode) {
+    switch(mode) {
+        case Reflex::On:return "On";
+        case Reflex::Boost:return "On + Boost";
+        default:return "Off";
+    }
+}
+std::string multiplier(int scale) { return scale>1?std::to_string(scale)+"x":"Off"; }
+std::string dimensions(int width,int height) {
+    return std::to_string(width)+" x "+std::to_string(height);
+}
+std::string clipped(std::string s,size_t limit) {
+    if(s.size()>limit)s=s.substr(0,limit-3)+"...";
+    return s;
+}
+const char* graphicsCredit(const VideoStatus& v) {
+    if(v.dlssAvailable||v.maxMultiplier>=2)
+        return v.reflexAvailable?"NVIDIA DLSS   /   NVIDIA Reflex":"NVIDIA DLSS";
+    return v.reflexAvailable?"NVIDIA Reflex":"";
+}
 uint32_t rgba(uint32_t argb) {
     return (argb & 0xff00ff00)|((argb>>16)&255)|((argb&255)<<16);
 }
@@ -86,18 +114,75 @@ float Hud::text(const std::string& str,float x,float y,float height,uint32_t col
 }
 int Hud::hover(float x,float y,Screen screen) const {
     x=x/scale-left;y=y/scale-top;
-    if(screen==Screen::Guide)return (x>=menuX && x<=menuX+menuW && y>=892 && y<964)?0:-1;
-    int rows=screen==Screen::Won?2:4;
+    if(screen==Screen::Guide||screen==Screen::Graphics) {
+        if(x>=menuX && x<=menuX+menuW && y>=backY && y<backY+72)return screen==Screen::Guide?0:3;
+        if(screen==Screen::Graphics&&x>=menuX&&x<=menuX+settingsW&&y>=settingsY&&y<settingsY+3*settingsH)
+            return int((y-settingsY)/settingsH);
+        return -1;
+    }
+    int rows=screen==Screen::Won?2:5;
     if(x<menuX||x>menuX+menuW||y<menuY||y>=menuY+rows*menuH)return -1;
     return int((y-menuY)/menuH);
 }
-void Hud::menu(const Game& game,const Interface& controls) {
+void Hud::graphics(const Interface& controls,const Stats& stats) {
+    const auto& v=stats.video;
+    const auto& active=v.active;
+    text("GRAPHICS",132,159,74,white,2,-3);
+    text(clipped(stats.adapter,85),menuX,273,25,grey,1,1);
+
+    // Three settings, each with a short explanation of its current mode.
+    const char* labels[]={"NVIDIA DLSS Super Resolution","NVIDIA Reflex Low Latency","DLSS Frame Generation"};
+    const bool available[]={v.dlssAvailable,v.reflexAvailable,v.maxMultiplier>=2};
+    const std::string values[]={resolutionMode(active.upscale),reflexMode(active.reflex),multiplier(active.multiplier)};
+    const char* details[]={
+        active.upscale==Upscale::Native?"Render at full output resolution.":"Reconstruct detail with the DLSS transformer preset K.",
+        active.reflex==Reflex::Boost?"Boost can lower latency and increase GPU power use.":"Reduce latency by timing CPU work to match the GPU.",
+        active.multiplier>1?"Applies during gameplay. Reflex stays on.":"Generate extra frames between rendered frames."};
+    for(int i=0;i<3;i++) {
+        float y=settingsY+i*settingsH;
+        bool selected=controls.selected==i;
+        uint32_t color=selected?ink:available[i]?white:grey;
+        quad(menuX,y,settingsW,settingsH-10,selected?amber:0xb909141c);
+        if(!selected)quad(menuX,y+settingsH-11,settingsW,1,0x597c9099);
+        text(labels[i],menuX+30,y+20,31,color);
+        text(available[i]?details[i]:"Unavailable on this configuration.",menuX+31,y+66,21,selected?ink:grey);
+        text(values[i],menuX+835,y+39,29,selected?ink:available[i]?gold:grey,0,1,true);
+        if(available[i]) {
+            float x=menuX+settingsW-47;
+            line(x,y+47,x+11,y+58,3,color);
+            line(x,y+67,x+11,y+56,3,color);
+        }
+    }
+
+    // Keep source and output dimensions distinct, including on an ultrawide display.
+    constexpr float column=1240,span=540;
+    int ow=v.outputWidth>0?v.outputWidth:int(w), oh=v.outputHeight>0?v.outputHeight:int(h);
+    int rw=v.renderWidth>0?v.renderWidth:ow, rh=v.renderHeight>0?v.renderHeight:oh;
+    quad(column,settingsY,span,3,amber);
+    text("RENDER RESOLUTION",column,365,22,grey,1,2);
+    text(dimensions(rw,rh),column,396,47,white,1);
+    text("OUTPUT RESOLUTION",column,490,22,grey,1,2);
+    text(dimensions(ow,oh),column,521,47,white,1);
+    quad(column,588,span,1,0x807d9099);
+    text("F3",column,617,23,gold,1);
+    text(controls.telemetry?"Telemetry on":"Telemetry off",column+74,616,24,white);
+    text("F4",column,665,23,gold,1);
+    text(controls.uncapped?"Frame limit off":"Frame limit 144 FPS",column+74,664,24,white);
+    if(!v.message.empty())text(clipped(v.message,110),menuX,756,24,gold,1);
+    text("UP / DOWN   SELECT     LEFT / RIGHT   CHANGE     ENTER   CYCLE",menuX,819,20,grey,1,1);
+    const bool back=controls.selected==3;
+    quad(menuX,backY,menuW,72,back?amber:0xee182733);
+    text("BACK",menuX+30,backY+19,29,back?ink:white,0,2);
+    text("ESC",menuX+392,backY+23,21,back?ink:grey,1,1);
+    text(graphicsCredit(v),column,backY+23,21,grey,1,1);
+}
+void Hud::menu(const Game& game,const Interface& controls,const Stats& stats) {
     auto screen=controls.screen;
     bool title=screen==Screen::Title, won=screen==Screen::Won, guide=screen==Screen::Guide;
     // Keep the entire monitor filled without stretching a concept plate.
     float sx=std::min(1.f,(w/h)/(16.f/9)),sy=std::min(1.f,(h/w)*(16.f/9));
     quad(-left,-top,w/scale,h/scale,0xffffffff,title?2:won?3:4,(1-sx)/2,(1-sy)/2,(1+sx)/2,(1+sy)/2);
-    quad(-left,-top,w/scale,h/scale,guide?0xc3081017:0x24081017);
+    quad(-left,-top,w/scale,h/scale,guide||screen==Screen::Graphics?0xc3081017:0x24081017);
     for(int i=0;i<256;i++) {
         float t=i/255.f;
         uint32_t a=uint32_t(248*std::clamp(1.44f-2.37f*t,0.f,1.f));
@@ -105,6 +190,10 @@ void Hud::menu(const Game& game,const Interface& controls) {
     }
     for(int j=0;j<3;j++)quad(145+j*20,91,13,31,amber,0,0,0,1,1,12);
     text("KINETIC PROVING GROUND",230,95,21,white,1,3);
+    if(screen==Screen::Graphics) {
+        graphics(controls,stats);
+        return;
+    }
     if(guide) {
         text("FIELD MANUAL",132,159,74,white,2,-3);
         text("Catch a moving mass. Aim to redirect its pull. Fire before the coils overheat.",menuX,282,31,white);
@@ -123,7 +212,10 @@ void Hud::menu(const Game& game,const Interface& controls) {
                 text(j?functions[i]:actions[i],x+203,y,26,white);
             }
         }
-        quad(menuX,892,menuW,72,amber);
+        quad(menuX+820,808,704,1,0x44687674);
+        text("F2",menuX+820,815,26,gold,1);
+        text("Graphics settings",menuX+1023,815,26,white);
+        quad(menuX,backY,menuW,72,amber);
         text("BACK",menuX+30,911,29,ink,0,2);
         text("ESC",menuX+392,915,21,ink,1,1);
         text(controls.uncapped?"F4   Frame limit off":"F4   Frame limit 144 FPS",menuX+820,913,25,grey,1);
@@ -137,10 +229,10 @@ void Hud::menu(const Game& game,const Interface& controls) {
         text(won?"CLEAR":"PAUSED",122,308,136,amber,2,-7,false,24);
         text(clockText(game.s.time)+"   /   "+std::to_string(game.s.kills)+" MACHINES DOWN",menuX,500,25,white,1,1);
     }
-    const char* primary[]={"START RUN","FIELD MANUAL","WATCH DEMO","EXIT"};
-    const char* pause[]={"RESUME","FIELD MANUAL","RESTART RUN","MAIN MENU"};
+    const char* primary[]={"START RUN","FIELD MANUAL","WATCH DEMO","GRAPHICS","EXIT"};
+    const char* pause[]={"RESUME","FIELD MANUAL","RESTART RUN","GRAPHICS","MAIN MENU"};
     const char* win[]={"RUN AGAIN","MAIN MENU"};
-    for(int i=0;i<(won?2:4);i++) {
+    for(int i=0;i<(won?2:5);i++) {
         float y=menuY+i*menuH;
         bool active=controls.selected==i;
         auto color=active?ink:white;
@@ -153,7 +245,9 @@ void Hud::menu(const Game& game,const Interface& controls) {
         }
         else quad(menuX,y+72,menuW,1,0x396b7e88);
         text((title?primary:won?win:pause)[i],menuX+30,y+19,30,color,0,2);
+        if(i==3)text("F2",menuX+366,y+24,22,active?ink:grey,1,1);
     }
+    if(won)text(graphicsCredit(stats.video),menuX,760,22,grey,1,1);
     text("W / S   SELECT       ENTER   CONFIRM",menuX,978,19,grey,1,1);
     if(controls.muted)text("M   UNMUTE",menuX+545,978,19,gold,1,1);
 }
@@ -209,10 +303,23 @@ void Hud::inGame(const Game& game,const Interface& controls,const Stats& stats,c
     }
     if(controls.telemetry) {
         char buf[128];
-        snprintf(buf,sizeof(buf),"%3.0f FPS  %s  GPU %.2f ms  %4.0f MiB  MOUSE %d%%",
-                 controls.fps,controls.uncapped?"FREE":"144 MAX",stats.gpuMs,stats.peakMiB,int(controls.sensitivity*50000+.5f));
-        quad(59-left,49-top,646,50,0xdc07111a);
-        text(buf,76-left,59-top,21,white,1);
+        const auto& v=stats.video;
+        const auto& active=v.active;
+        quad(59-left,49-top,650,108,0xe107111a);
+        char latency[32]="--";
+        if(v.pcLatencyMs>0)snprintf(latency,sizeof(latency),"%.2f ms",v.pcLatencyMs);
+        snprintf(buf,sizeof(buf),"%.0f RENDER FPS   GPU %.2f ms   SIM TO GPU %s",controls.fps,stats.gpuMs,latency);
+        text(buf,76-left,57-top,21,white,1);
+        snprintf(buf,sizeof(buf),"%s%s  REFLEX %s  FG %s  %s",
+                 active.upscale==Upscale::Native?"":"DLSS ",resolutionMode(active.upscale),
+                 reflexMode(active.reflex),multiplier(active.multiplier).c_str(),
+                 controls.uncapped?"FREE":"144 MAX");
+        text(buf,76-left,89-top,21,gold,1);
+        snprintf(buf,sizeof(buf),"%dx%d > %dx%d   %.0f MiB PEAK   MOUSE %d%%",
+                 v.renderWidth>0?v.renderWidth:int(w),v.renderHeight>0?v.renderHeight:int(h),
+                 v.outputWidth>0?v.outputWidth:int(w),v.outputHeight>0?v.outputHeight:int(h),
+                 stats.peakMiB,int(controls.sensitivity*50000+.5f));
+        text(buf,76-left,121-top,21,grey,1);
     }
     if(controls.screen==Screen::Demo) {
         quad(728,49-top,464,48,0xe107111a);
@@ -272,7 +379,7 @@ void Hud::inGame(const Game& game,const Interface& controls,const Stats& stats,c
 const Overlay& Hud::draw(const Game& game,const Interface& controls,const Stats& stats,const std::vector<Fx>& effects) {
     ui.cover=controls.screen!=Screen::Play&&controls.screen!=Screen::Demo;
     ui.vertices.clear();
-    if(ui.cover)menu(game,controls);
+    if(ui.cover)menu(game,controls,stats);
     else inGame(game,controls,stats,effects);
     return ui;
 }
