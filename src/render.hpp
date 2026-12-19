@@ -18,6 +18,7 @@ struct Overlay {
 };
 struct Stats {
     VideoStatus video;
+    uint32_t psoHits{}, psoMisses{}, psoSaves{};
     std::string adapter;
     double gpuMs{}, peakMiB{};
     bool synced{};

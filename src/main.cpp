@@ -175,6 +175,13 @@ struct Client {
     Client(HWND window,int w,int h,bool automated,VideoSettings video):
         hwnd(window),hud(w,h),gpu(hwnd,w,h,hud.atlas,game.fragments,video),width(w),height(h),automated(automated) {
         hud.atlas.rgba.clear();hud.atlas.rgba.shrink_to_fit();
+        stage.animate(game,0,float(width)/height);
+        if(gpu.stats.video.active.upscale!=Upscale::Native) {
+            gpu.begin(false);
+            gpu.draw(stage.frame,stage.world,stage.dynamic,stage.alpha,stage.hand,
+                     hud.draw(game,ui,gpu.stats,stage.effects));
+            gpu.wait();
+        }
     }
     void show(Screen screen) {
         input.lock(hwnd,!automated&&screen==Play&&input.focused);
@@ -374,6 +381,68 @@ struct Client {
             <<"Restart input to GPU fence (ms) "<<ms<<"\n";
         require(ms<150,"Restart took 150 ms or more");
     }
+    void verifyGraphics(bool requireSdk) {
+        ui.muted=true;
+        auto& v=gpu.stats.video;
+        std::ofstream out("graphics.txt");
+        auto require=[&](bool ok,const char* why) {
+            if(!ok) {
+                out<<why<<"  "<<v.message<<std::endl;
+                throw std::runtime_error(std::string(why)+"  "+v.message);
+            }
+        };
+        auto press=[&](UINT vk) {
+            gpu.begin(false);
+            procedure(hwnd,WM_KEYDOWN,vk,0);
+            procedure(hwnd,WM_KEYUP,vk,0);
+            controls();input.clear();
+            render(dt);
+        };
+        auto runFrames=[&](Upscale mode,int multiplier,Reflex reflex) {
+            uint64_t evaluations=v.evaluations,resets=v.resets,fg=v.fgFrames;
+            uint64_t sleeps=v.sleeps,markers=v.markers,cameras=v.cameras;
+            start(Demo);
+            for(int i=0;i<32;++i)render(dt);
+            gpu.wait();
+            require(v.active==VideoSettings{mode,reflex,multiplier},"Requested settings did not survive gameplay");
+            require(v.evaluations-evaluations==(mode==Upscale::Native?0:32),"Incorrect DLSS evaluation count");
+            if(mode!=Upscale::Native)require(v.resets-resets==1,"Invalid history reset count");
+            if(v.reflexAvailable)require(v.sleeps-sleeps==32&&v.markers-markers>=192&&v.cameras-cameras==32,
+                "Incomplete Reflex frame markers or camera submissions");
+            require(v.fgFrames-fg==(multiplier>1?32:0)&&!v.lastFgStatus,"Frame Generation status failed");
+            out<<"OK    "<<v.renderWidth<<" x "<<v.renderHeight<<"    DLSS evaluations "<<v.evaluations-evaluations
+               <<"    Reflex "<<int(reflex)<<"    FG "<<multiplier<<"x"<<std::endl;
+            press(VK_ESCAPE);press(VK_F2);
+            require(ui.screen==Graphics,"Could not reopen graphics menu");
+        };
+        procedure(hwnd,WM_SETFOCUS,0,0);
+        require(!requireSdk||(v.dlssAvailable&&v.reflexAvailable),"DLSS and Reflex are required by this test");
+        const auto initial=v.active;
+        const int maxMultiplier=v.maxMultiplier;
+        runFrames(Upscale::Native,1,initial.reflex);
+        press(VK_RIGHT);
+        const auto sr=v.dlssAvailable?Upscale::Quality:Upscale::Native;
+        press(VK_DOWN);press(VK_RIGHT);
+        runFrames(sr,1,v.reflexAvailable?Reflex::Boost:Reflex::Off);
+        press(VK_RIGHT);
+        const auto balanced=v.dlssAvailable?Upscale::Balanced:Upscale::Native;
+        press(VK_DOWN);press(VK_RIGHT);
+        runFrames(balanced,1,Reflex::Off);
+        if(maxMultiplier>1) {
+            for(int i=2;i<=maxMultiplier;++i) {
+                press(VK_DOWN);press(VK_DOWN);press(VK_RIGHT);
+                runFrames(balanced,i,Reflex::On);
+            }
+            press(VK_DOWN);press(VK_DOWN);press(VK_RIGHT);
+            require(v.active.multiplier==1,"Could not disable Frame Generation");
+            press(VK_UP);press(VK_UP);
+        }
+        press(VK_RIGHT);
+        runFrames(Upscale::Native,1,maxMultiplier>1?Reflex::On:Reflex::Off);
+        require(v.maxMultiplier==maxMultiplier,"Frame Generation support changed during swap-chain recreation");
+        out<<"Graphics menu, runtime mode changes and gameplay passed. Hidden window, no generated frame count test.\n";
+        require(bool(out),"Cannot write graphics.txt");
+    }
     void verify(bool capture,double bootMs,VideoSettings requested,bool visible,bool requireReflex) {
         ui.muted=true;
         const auto reference=fractureSites();
@@ -427,8 +496,10 @@ struct Client {
         bool meets=p99gpu<=9.5&&p99wall<=9.5&&gpu.stats.peakMiB>0&&gpu.stats.peakMiB<=11200000000./1048576.
                    &&game.s.tick/total>=120 && bootMs<12000;
         auto& v=gpu.stats.video;
+        std::vector<double> latency(v.latencyMs.begin(),v.latencyMs.begin()+std::min<size_t>(v.latencyCount,v.latencyMs.size()));
+        double p99latency=latency.empty()?0:p99(latency);
         auto mode=v.active.upscale;
-        bool srMatch=requested.upscale==mode && (mode==Upscale::Native||v.evaluations==game.s.tick);
+        bool srMatch=requested.upscale==mode && (mode==Upscale::Native||(v.warmups==1&&v.evaluations-v.warmups==game.s.tick));
         bool fgMatch=requested.multiplier==v.active.multiplier && (requested.multiplier==1||
                      (v.fgFrames==game.s.tick&&v.presentations>=.95*requested.multiplier*v.fgFrames&&v.lastFgStatus==0));
         bool reflexMatch=v.reflexAvailable?(v.active.reflex==requested.reflex&&v.sleeps>=game.s.tick&&v.markers>=game.s.tick*6)
@@ -439,11 +510,12 @@ struct Client {
             <<"Impulse Bank  /  "<<gpu.stats.adapter<<"  /  "<<width<<" x "<<height<<"\n"
             <<"Render source          "<<v.renderWidth<<" x "<<v.renderHeight<<"\n"
             <<"Super resolution       "<<(mode==Upscale::Native?"Native":mode==Upscale::Quality?"DLSS Quality K":"DLSS Balanced K")<<"\n"
-            <<"DLSS evaluations       "<<v.evaluations<<" (history resets "<<v.resets<<")\n"
+            <<"DLSS gameplay frames   "<<v.evaluations-v.warmups<<" (warmups "<<v.warmups<<", total resets "<<v.resets<<")\n"
             <<"NVIDIA Reflex          "<<(!v.reflexAvailable?"Unavailable":v.active.reflex==Reflex::Boost?"On + Boost":v.active.reflex==Reflex::On?"On":"Off")<<"\n"
             <<"Reflex sleeps/markers  "<<v.sleeps<<" / "<<v.markers<<"\n"
             <<"Camera submissions     "<<v.cameras<<"\n"
-            <<"Sim to GPU end (ms)    "<<(v.pcLatencyMs>0?std::to_string(v.pcLatencyMs):"Unavailable")<<"\n"
+            <<"Sim to GPU end (ms)    "<<(latency.empty()?"Unavailable":"median "+std::to_string(latency[latency.size()/2])+
+                ", p99 "+std::to_string(p99latency)+", n="+std::to_string(latency.size()))<<"\n"
             <<"Frame generation       "<<v.active.multiplier<<"x (max "<<v.maxMultiplier<<"x, status "<<v.lastFgStatus<<")\n"
             <<"FG presents / renders  "<<v.presentations<<" / "<<v.fgFrames<<"\n"
             <<"FG presents per second "<<v.presentations/total<<"\n"
@@ -451,6 +523,7 @@ struct Client {
             <<"Requested mode check   "<<(srMatch&&fgMatch&&reflexMatch?"PASS":"FAIL")<<"\n"
             <<"DXR inline diffuse bounce + glossy reflections, 120 Hz fixed-step replay\n"
             <<"Startup to ready (ms)   "<<bootMs<<"\n"
+            <<"PSO hits/misses/saved  "<<gpu.stats.psoHits<<" / "<<gpu.stats.psoMisses<<" / "<<gpu.stats.psoSaves<<"\n"
             <<"Frames                 "<<game.s.tick<<"\n"
             <<"Pillar fractures       "<<fractures<<"\n"
             <<"Heavy site readback    "<<(gpu.stats.synced?"512 matched":"CPU fallback")<<"\n"
@@ -471,8 +544,10 @@ int launch(HINSTANCE instance,const std::string& args) {
     auto t=Clock::now();
     bool capture=args.find("--capture")!=std::string::npos;
     bool checkControls=args.find("--check-controls")!=std::string::npos;
-    bool automated=capture||checkControls||args.find("--benchmark")!=std::string::npos;
-    bool visible=automated&&!checkControls&&args.find("--visible")!=std::string::npos;
+    bool checkGraphics=args.find("--check-graphics")!=std::string::npos;
+    bool prewarm=args.find("--prewarm")!=std::string::npos;
+    bool automated=capture||checkControls||checkGraphics||prewarm||args.find("--benchmark")!=std::string::npos;
+    bool visible=automated&&!checkControls&&!checkGraphics&&!prewarm&&args.find("--visible")!=std::string::npos;
     bool windowed=args.find("--windowed")!=std::string::npos;
     bool fourK=args.find("--4k")!=std::string::npos;
     VideoSettings video;
@@ -506,8 +581,18 @@ int launch(HINSTANCE instance,const std::string& args) {
     }
     {
         auto client=std::make_unique<Client>(hwnd,w,h,automated,video);
-        if(checkControls)client->verifyControls();
-        else if(automated)client->verify(capture,std::chrono::duration<double,std::milli>(Clock::now()-t).count(),
+        const double bootMs=std::chrono::duration<double,std::milli>(Clock::now()-t).count();
+        if(prewarm) {
+            const auto& stats=client->gpu.stats;
+            std::ofstream report("prewarm.txt");
+            report<<stats.adapter<<"\nPSO hits / misses / saved  "<<stats.psoHits<<" / "<<stats.psoMisses
+                  <<" / "<<stats.psoSaves<<"\nStartup to ready (ms)      "<<bootMs<<"\n";
+            if(!report||(!stats.psoHits&&!stats.psoSaves)||(stats.psoMisses&&!stats.psoSaves))
+                throw std::runtime_error("Incomplete pipeline cache. Check write permissions and driver support.");
+        }
+        else if(checkGraphics)client->verifyGraphics(args.find("--require-streamline")!=std::string::npos);
+        else if(checkControls)client->verifyControls();
+        else if(automated)client->verify(capture,bootMs,
             video,visible,args.find("--reflex-")!=std::string::npos);
         else client->run();
     }
@@ -524,7 +609,7 @@ int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPSTR args,int) {
     } catch(const std::exception& e) {
         ib::input.lock(nullptr,false);
         std::ofstream("error.log")<<e.what()<<'\n';
-        if(!strstr(args,"--capture")&&!strstr(args,"--benchmark")&&!strstr(args,"--check-controls"))
+        if(!strstr(args,"--capture")&&!strstr(args,"--benchmark")&&!strstr(args,"--check-")&&!strstr(args,"--prewarm"))
             MessageBoxA(nullptr,e.what(),"Impulse Bank",MB_ICONERROR);
     }
     if(SUCCEEDED(hr))CoUninitialize();

@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include <cstdint>
+#include <array>
 
 namespace ib {
 enum class Upscale { Native, Quality, Balanced };
@@ -16,8 +17,10 @@ struct VideoStatus {
     bool dlssAvailable{}, reflexAvailable{}, pacing{};
     int maxMultiplier=1, renderWidth{}, renderHeight{}, outputWidth{}, outputHeight{};
     double pcLatencyMs{}; // driver timestamps, never a click-to-photon estimate
+    std::array<double,2048> latencyMs{};
+    uint64_t latencyCount{};
     std::string message;
-    uint64_t evaluations{}, resets{}, sleeps{}, markers{}, cameras{}, presentations{}, fgFrames{};
+    uint64_t evaluations{}, warmups{}, resets{}, sleeps{}, markers{}, cameras{}, presentations{}, fgFrames{};
     uint32_t lastFgStatus{};
 };
 }

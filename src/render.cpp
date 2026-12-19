@@ -1,6 +1,7 @@
 #include "render.hpp"
 #include "streamline.hpp"
 #include "meshes.hpp"
+#include "pipeline_cache.hpp"
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -118,7 +119,7 @@ struct Renderer::Impl {
     Geometry geo;
     Resource mesh, shadow, depth, hdr, atlas, art[3], debris, tlas, scratch, blas[meshCount];
     Resource vectors, resolved, hudless, overlay;
-    bool depthReadable{};
+    bool depthReadable{},prepareSR{};
     PSO prepass, opaque, shadowPass, transparent, weapon, sky, film, hud, fracture, chips, dust;
     D3D12_VERTEX_BUFFER_VIEW vb{};
     std::vector<Resource> staging;
@@ -180,21 +181,25 @@ struct Renderer::Impl {
         art[2]=upload(loadArt(L"art/03-proving-ground-vista.png"),5);
         targets(video);
         loading(hwnd,62);
-        pipelines();
+        PipelineCache cache(device.Get());
+        pipelines(cache);
         loading(hwnd,87);
         createGeometry();
-        syncSites(pool);
+        syncSites(pool,cache);
+        stats.psoHits=cache.hits;
+        stats.psoMisses=cache.misses;
+        stats.psoSaves=cache.save();
         loading(hwnd,100);
         staging.clear();
     }
     // Transfer the heavy sites once during warm-up. Simulation ticks never
     // wait on a readback and subsequent collisions belong entirely to Tier 1.
-    void syncSites(FragmentPool& pool) {
+    void syncSites(FragmentPool& pool,PipelineCache& cache) {
         auto code=shader("proxiesCS");
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
         d.pRootSignature=root.Get(); d.CS={code.data(),code.size()};
         PSO generate;
-        DX(device->CreateComputePipelineState(&d,IID_PPV_ARGS(&generate)));
+        DX(cache.compute(L"proxiesCS",d,generate));
         auto sites=buffer(sizeof(pool),gpuHeap,uavState);
         auto cpu=buffer(sizeof(pool),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
         cmd->SetComputeRootSignature(root.Get());
@@ -256,6 +261,7 @@ struct Renderer::Impl {
         if(stats.video.active.upscale!=Upscale::Native) {
             resolved=texture(w,h,hdrFormat,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,readState);
         }
+        prepareSR=bool(resolved);
         device->CreateShaderResourceView(resolved?resolved.Get():hdr.Get(),nullptr,handle(srv,7));
         if(stats.video.active.multiplier>1) {
             rt(hudless,frames+2,w,h,colorFormat,computeRead);
@@ -345,7 +351,7 @@ struct Renderer::Impl {
         return result;
     }
     enum Pass { DepthOnly, Surface, Shadow, Alpha, Gun, Sky, Post, UI, Debris, Dust };
-    PSO pass(Pass type,const char* vs,const char* ps) {
+    PSO pass(PipelineCache& cache,Pass type,const char* vs,const char* ps) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature=root.Get();
         auto v=shader(vs),p=ps?shader(ps):std::vector<char>();
@@ -397,10 +403,10 @@ struct Renderer::Impl {
             d.DepthStencilState.DepthWriteMask=(visible||b.BlendEnable)?D3D12_DEPTH_WRITE_MASK_ZERO:D3D12_DEPTH_WRITE_MASK_ALL;
         }
         PSO result;
-        check(device->CreateGraphicsPipelineState(&d,IID_PPV_ARGS(&result)),vs);
+        check(cache.graphics(type,d,result),vs);
         return result;
     }
-    void pipelines() {
+    void pipelines(PipelineCache& cache) {
         D3D12_ROOT_PARAMETER params[8]{};
         params[7].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
         params[7].Descriptor.ShaderRegister=9;
@@ -424,20 +430,20 @@ struct Renderer::Impl {
         DX(D3D12SerializeRootSignature(&r,D3D_ROOT_SIGNATURE_VERSION_1,&code,&msg));
         DX(device->CreateRootSignature(0,code->GetBufferPointer(),code->GetBufferSize(),IID_PPV_ARGS(&root)));
         // Identical vertex bytecode keeps jitter and near-hand depth bit-exact.
-        prepass=pass(DepthOnly,"worldVS",nullptr);
-        opaque=pass(Surface,"worldVS","surfacePS");
-        shadowPass=pass(Shadow,"shadowVS",nullptr);
-        transparent=pass(Alpha,"worldVS","surfacePS");
-        weapon=pass(Gun,"worldVS","surfacePS");
-        sky=pass(Sky,"fullVS","skyPS");
-        film=pass(Post,"fullVS","filmPS");
-        hud=pass(UI,"hudVS","hudPS");
-        chips=pass(Debris,"debrisVS","surfacePS");
-        dust=pass(Dust,"dustVS","dustPS");
+        prepass=pass(cache,DepthOnly,"worldVS",nullptr);
+        opaque=pass(cache,Surface,"worldVS","surfacePS");
+        shadowPass=pass(cache,Shadow,"shadowVS",nullptr);
+        transparent=pass(cache,Alpha,"worldVS","surfacePS");
+        weapon=pass(cache,Gun,"worldVS","surfacePS");
+        sky=pass(cache,Sky,"fullVS","skyPS");
+        film=pass(cache,Post,"fullVS","filmPS");
+        hud=pass(cache,UI,"hudVS","hudPS");
+        chips=pass(cache,Debris,"debrisVS","surfacePS");
+        dust=pass(cache,Dust,"dustVS","dustPS");
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
         auto cs=shader("fractureCS");
         d.pRootSignature=root.Get(); d.CS={cs.data(),cs.size()};
-        DX(device->CreateComputePipelineState(&d,IID_PPV_ARGS(&fracture)));
+        DX(cache.compute(L"fractureCS",d,fracture));
     }
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS topInputs(UINT count) {
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS i{};
@@ -515,7 +521,10 @@ struct Renderer::Impl {
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         auto dest=handle(rtv,idx);
         auto base=b.memory->GetGPUVirtualAddress();
-        if(!ui.cover) {
+        // Initialize the actual reconstruction model behind a full-screen menu.
+        // The next gameplay frame starts with clean history and its own token.
+        const bool warmup=ui.cover&&prepareSR;
+        if(!ui.cover||warmup) {
             constexpr UINT instancesOffset=512, descOffset=instancesOffset+capacity*sizeof(Instance);
             constexpr UINT previousOffset=descOffset+capacity*sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
             static_assert(previousOffset+capacity*sizeof(temporal::Transform)<=6*1024*1024);
@@ -626,6 +635,11 @@ struct Renderer::Impl {
             barrier(hdr,targetState,computeRead);
             if(resolved)barrier(resolved,readState,uavState);
             reconstructed=streamline.scene(cmd.Get(),v,motion,hdr.Get(),depth.Get(),vectors.Get(),resolved.Get());
+            prepareSR=false;
+            if(warmup) {
+                if(reconstructed)++stats.video.warmups;
+                history.invalidate();
+            }
             if(resolved)barrier(resolved,uavState,readState);
             barrier(hdr,computeRead,readState);
             // Streamline owns compute bindings during reconstruction. Rebind
@@ -697,9 +711,12 @@ struct Renderer::Impl {
         b.ready=++serial;
         DX(queue->Signal(fence.Get(),serial));
         if(back) { sync(serial);saveImage(capture,back,w,h,pitch); }
-        if(!ui.cover&&resolved&&!reconstructed) {
+        const bool failedSR=(!ui.cover||warmup)&&resolved&&!reconstructed;
+        if(failedSR||(generationLoaded&&stats.video.active.multiplier==1)) {
             auto error=stats.video.message;
-            auto fallback=stats.video.active;fallback.upscale=Upscale::Native;fallback.multiplier=1;
+            auto fallback=stats.video.active;
+            if(failedSR)fallback.upscale=Upscale::Native;
+            fallback.multiplier=1;
             idle();targets(fallback);
             stats.video.message=error.empty()?"DLSS unavailable. Using native rendering.":error;
         }
@@ -710,6 +727,11 @@ Renderer::Renderer(HWND hwnd,int width,int height,const PixelData& atlas,Fragmen
 }
 void Renderer::settings(VideoSettings desired) {
     if(desired==stats.video.active)return;
+    if(desired.upscale==stats.video.active.upscale&&desired.multiplier==stats.video.active.multiplier) {
+        if(stats.video.reflexAvailable)
+            stats.video.active.reflex=desired.multiplier>1&&desired.reflex==Reflex::Off?Reflex::On:desired.reflex;
+        return;
+    }
     p->idle();p->targets(desired);
 }
 void Renderer::begin(bool capped){p->streamline.begin(capped);}

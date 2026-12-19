@@ -69,8 +69,8 @@ sl::float3 xyz(Vec3 v){return {v.x,v.y,v.z};}
 struct Streamline::Runtime {
     HMODULE library{};
     VideoStatus& status;
-    bool initialized{},attached{},allocated{},generating{},frameOpen{};
-    unsigned index{},ping{};
+    bool initialized{},attached{},allocated{},generating{},frameOpen{},tagged{};
+    unsigned index{},ping{},minDimension{};
     uint64_t latestReport{};
     int appliedMode=-1,appliedLimit=-1;
     sl::FrameToken* frame{};
@@ -183,10 +183,15 @@ struct Streamline::Runtime {
         if(!status.reflexAvailable||index%20)return;
         sl::ReflexState info{};
         if(slReflexGetState(info)!=ok||!info.latencyReportAvailable)return;
-        for(auto& report:info.frameReport) {
-            if(report.frameID<=latestReport||!report.simStartTime||report.gpuRenderEndTime<report.simStartTime)continue;
-            latestReport=report.frameID;
-            status.pcLatencyMs=(report.gpuRenderEndTime-report.simStartTime)*.001;
+        const auto previous=latestReport;
+        for(const auto& report:info.frameReport) {
+            if(report.frameID<=previous||!report.simStartTime||report.gpuRenderEndTime<=report.simStartTime)continue;
+            const double ms=(report.gpuRenderEndTime-report.simStartTime)*.001;
+            status.latencyMs[status.latencyCount++%status.latencyMs.size()]=ms;
+            if(report.frameID>latestReport) {
+                latestReport=report.frameID;
+                status.pcLatencyMs=ms;
+            }
         }
     }
 };
@@ -221,7 +226,10 @@ void Streamline::attach(ID3D12Device* d,IDXGIFactory2* f,LUID luid) {
     if(status.reflexAvailable&&available(sl::kFeatureDLSS_G)&&FN(sl::kFeatureDLSS_G,slDLSSGGetState)&&
        FN(sl::kFeatureDLSS_G,slDLSSGSetOptions)) {
         sl::DLSSGState state{};
-        if(r.slDLSSGGetState(r.viewport,state,nullptr)==ok)status.maxMultiplier=1+int(std::min(state.numFramesToGenerateMax,2u));
+        if(r.slDLSSGGetState(r.viewport,state,nullptr)==ok) {
+            status.maxMultiplier=1+int(std::min(state.numFramesToGenerateMax,2u));
+            r.minDimension=state.minWidthOrHeight;
+        }
     }
 #endif
 #undef FN
@@ -272,6 +280,9 @@ void Streamline::presentEnd() {
                 status.active.multiplier=1;
                 enableGeneration(false);
             }
+        } else {
+            status.active.multiplier=1;
+            enableGeneration(false);
         }
     }
     r.latency();
@@ -289,6 +300,10 @@ void Streamline::configure(VideoSettings wanted,int w,int h) {
     status.outputWidth=status.renderWidth=w;
     status.outputHeight=status.renderHeight=h;
     if(r.attached)status.message.clear();
+    if(std::min(w,h)<int(r.minDimension)) {
+        status.maxMultiplier=1;
+        status.message="Output resolution too low for Frame Generation";
+    }
     wanted.multiplier=std::clamp(wanted.multiplier,1,status.maxMultiplier);
     if(wanted.multiplier>1&&wanted.reflex==Reflex::Off)wanted.reflex=Reflex::On;
     if(!status.reflexAvailable)wanted.reflex=Reflex::Off;
@@ -315,6 +330,14 @@ void Streamline::configure(VideoSettings wanted,int w,int h) {
 }
 void Streamline::enableGeneration(bool gameplay) {
     auto& r=*rt;
+    if(!gameplay&&r.frame&&r.tagged) {
+        constexpr auto valid=sl::ResourceLifecycle::eValidUntilPresent;
+        sl::ResourceTag empty[]={{nullptr,sl::kBufferTypeDepth,valid},{nullptr,sl::kBufferTypeMotionVectors,valid},
+            {nullptr,sl::kBufferTypeScalingInputColor,valid},{nullptr,sl::kBufferTypeScalingOutputColor,valid},
+            {nullptr,sl::kBufferTypeHUDLessColor,valid},{nullptr,sl::kBufferTypeUIColorAndAlpha,valid}};
+        if(r.check(r.slSetTagForFrame(*r.frame,r.viewport,empty,UINT(std::size(empty)),nullptr),"Clear DLSS tags"))
+            r.tagged=false;
+    }
     bool enabled=gameplay&&status.active.multiplier>1&&status.reflexAvailable;
     if(enabled==r.generating)return;
     sl::DLSSGOptions o{};
@@ -327,14 +350,18 @@ void Streamline::enableGeneration(bool gameplay) {
     o.mvecBufferFormat=DXGI_FORMAT_R16G16_FLOAT;o.depthBufferFormat=DXGI_FORMAT_R32_FLOAT;
     o.enableUserInterfaceRecomposition=sl::eTrue;
     if(!r.slDLSSGSetOptions||!r.check(r.slDLSSGSetOptions(r.viewport,o),"Frame Generation options")) {
-        status.active.multiplier=1;return;
+        status.active.multiplier=1;r.generating=false;return;
     }
     r.generating=enabled;
 }
 bool Streamline::scene(ID3D12GraphicsCommandList* cmd,const View& view,const temporal::Motion& motion,
                        ID3D12Resource* color,ID3D12Resource* depth,ID3D12Resource* vectors,ID3D12Resource* output) {
     auto& r=*rt;
-    if(!r.frame)return false;
+    auto failure=[&]() {
+        if(r.generating) {status.active.multiplier=1;enableGeneration(false);}
+        return false;
+    };
+    if(!r.frame)return failure();
     if(r.slReflexSetCameraData) {
         sl::ReflexCameraData camera{};
         camera.worldToViewMatrix=matrix(temporal::worldToView(view));
@@ -358,19 +385,22 @@ bool Streamline::scene(ID3D12GraphicsCommandList* cmd,const View& view,const tem
     c.cameraMotionIncluded=sl::eTrue;c.depthInverted=c.motionVectors3D=sl::eFalse;
     c.reset=motion.reset?sl::eTrue:sl::eFalse;
     status.resets+=motion.reset;
-    if(!r.check(r.slSetConstants(c,*r.frame,r.viewport),"Frame constants"))return false;
+    if(!r.check(r.slSetConstants(c,*r.frame,r.viewport),"Frame constants"))return failure();
     constexpr auto tex=sl::ResourceType::eTex2d;
     constexpr auto valid=sl::ResourceLifecycle::eValidUntilPresent;
+    constexpr auto evaluate=sl::ResourceLifecycle::eValidUntilEvaluate;
     constexpr auto read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     sl::Resource z(tex,depth,read),mv(tex,vectors,read),src(tex,color,read),dst(tex,output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     sl::Extent input{0,0,UINT(status.renderWidth),UINT(status.renderHeight)};
     sl::Extent full{0,0,UINT(status.outputWidth),UINT(status.outputHeight)};
     sl::ResourceTag tags[]={{&z,sl::kBufferTypeDepth,valid,&input},{&mv,sl::kBufferTypeMotionVectors,valid,&input},
-        {&src,sl::kBufferTypeScalingInputColor,valid,&input},{&dst,sl::kBufferTypeScalingOutputColor,valid,&full}};
-    if(!r.check(r.slSetTagForFrame(*r.frame,r.viewport,tags,output?4:2,cmd),"DLSS input tags")||!output)return false;
+        {&src,sl::kBufferTypeScalingInputColor,evaluate,&input},{&dst,sl::kBufferTypeScalingOutputColor,evaluate,&full}};
+    r.tagged=true;
+    if(!r.check(r.slSetTagForFrame(*r.frame,r.viewport,tags,output?4:2,cmd),"DLSS input tags"))return failure();
+    if(!output)return false; // Native rendering only supplies depth and motion for FG.
     const sl::BaseStructure* args[]={&r.viewport};
     r.allocated=true;
-    if(!r.check(r.slEvaluateFeature(sl::kFeatureDLSS,*r.frame,args,1,cmd),"DLSS evaluation"))return false;
+    if(!r.check(r.slEvaluateFeature(sl::kFeatureDLSS,*r.frame,args,1,cmd),"DLSS evaluation"))return failure();
     ++status.evaluations;
     return true;
 }
