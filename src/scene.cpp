@@ -1026,8 +1026,11 @@ void buildFrame(Batch& dynamic, Batch& transparent, Batch& gauntlet, const Game&
     gauntlet.clear();
     Model world{dynamic}, fx{transparent};
     const Body* target=game.catchTarget();
-    for(const Body& body:game.s.bodies) {
-        if(body.active) renderBody(world,fx,body,game.s.time,view,&body==target);
+    for(uint32_t slot=0;slot<game.s.bodies.size();++slot) {
+        const Body& body=game.s.bodies[slot];
+        if(!body.active)continue;
+        dynamic.startBody(slot,body.id);
+        renderBody(world,fx,body,game.s.time,view,&body==target);
     }
     Vec3 emitter=capacitor(gauntlet,game.s,view,effects);
     for(const Fx& effect:effects) transient(fx,effect,emitter,view,effects);
