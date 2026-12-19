@@ -334,24 +334,16 @@ struct Tick {
         emit(Cue::Break,pillar,speed,dir);
         chain();
         stop(speed>250 ? .11f : .065f);
-        // A fixed stratified subset of the large fragments forms the CPU
-        // interaction layer. Fine gravel has no effect on future input replays.
-        auto sample=[&] {
-            s.seed^=s.seed<<13;
-            s.seed^=s.seed>>17;
-            s.seed^=s.seed<<5;
-            return float(s.seed>>8)*(1.f/16777216);
-        };
         for (int i=0;i<128;++i) {
-            Vec3 offset{(float(i%4)+.15f+.7f*sample())*.5f-1,
-                        (float(i/16)+.15f+.7f*sample())*.75f-3,
-                        (float(i/4%4)+.15f+.7f*sample())*.5f-1};
+            const auto& site=game.fragments[first-primaryCount+i];
+            Vec3 offset=site.offset;
             Body& b=s.bodies[first+i];
-            float mass=6+34*sample(), r=.045f*std::cbrt(mass);
+            float mass=site.mass, r=.045f*std::cbrt(mass);
             setBody(s,b,Shard,pillar.pos+offset,{r,r*.75f,r*.9f},mass);
             Vec3 outward=norm({offset.x,offset.y*.22f,offset.z});
-            b.vel=(outward+dir*.2f)*(6+19*sample())+up*(2+8*sample());
-            b.yaw=sample()*2*pi;
+            b.vel=(outward+dir*.2f)*site.speed+up*site.lift;
+            b.yaw=site.angle;
+            s.seed=site.seed;
         }
     }
 
@@ -584,7 +576,26 @@ struct Tick {
 };
 } // namespace
 
-Game::Game() {
+FragmentPool fractureSites() {
+    uint32_t seed=42;
+    auto sample=[&] {
+        seed^=seed<<13;
+        seed^=seed>>17;
+        seed^=seed<<5;
+        return float(seed>>8)*(1.f/16777216);
+    };
+    FragmentPool pool;
+    for(size_t n=0;n<pool.size();++n) {
+        int i=n%128;
+        pool[n]={{(float(i%4)+.15f+.7f*sample())*.5f-1,
+                  (float(i/16)+.15f+.7f*sample())*.75f-3,
+                  (float(i/4%4)+.15f+.7f*sample())*.5f-1},
+                 6+34*sample(),6+19*sample(),2+8*sample(),sample()*2*pi,seed};
+    }
+    return pool;
+}
+
+Game::Game(const FragmentPool& pool):fragments(pool) {
     events.reserve(256);
     s.player.grounded=true;
     size_t i=0;

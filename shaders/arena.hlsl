@@ -230,6 +230,39 @@ float4 hudPS(UiOut i):SV_Target {
     return c;
 }
 
+// Heavy fracture sites have a separate mass stratum from fine debris. Generate
+// all 512 before play so a fast shot never stalls the input thread for readback.
+struct HeavySite {
+    float3 offset;
+    float mass, speed, lift, angle;
+    uint seed;
+};
+RWStructuredBuffer<HeavySite> heavy : register(u0);
+uint advance(uint seed) {
+    seed^=seed<<13;
+    seed^=seed>>17;
+    return seed^(seed<<5);
+}
+float nextSite(inout uint seed) {
+    seed=advance(seed);
+    return float(seed>>8)/16777216;
+}
+[numthreads(64,1,1)]
+void proxiesCS(uint index:SV_DispatchThreadID) {
+    uint i=index%128;
+    uint seed=42;
+    [loop]for(uint j=0;j<index*7;j++)seed=advance(seed);
+    precise float x=(float(i%4)+.15+.7*nextSite(seed))*.5-1;
+    precise float y=(float(i/16)+.15+.7*nextSite(seed))*.75-3;
+    precise float z=(float(i/4%4)+.15+.7*nextSite(seed))*.5-1;
+    precise float mass=6+34*nextSite(seed);
+    precise float speed=6+19*nextSite(seed);
+    precise float lift=2+8*nextSite(seed);
+    precise float angle=nextSite(seed)*2*3.14159265359;
+    HeavySite h={float3(x,y,z),mass,speed,lift,angle,seed};
+    heavy[index]=h;
+}
+
 // A jittered 10 x 32 x 8 site lattice for each of four breakable pillars.
 // Intersect the six local support rays with the neighboring Voronoi bisectors.
 // The octahedral hulls approximate cells without a variable-size vertex pool.

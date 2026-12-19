@@ -9,7 +9,7 @@ struct Interface {
     bool timer{}, hidden{}, muted{}, hints=true;
     float sensitivity=.002f;
     float fps{};
-    bool telemetry{};
+    bool telemetry{},uncapped{};
 };
 struct Glyph { float x,y,w,h,advance; };
 class Hud {

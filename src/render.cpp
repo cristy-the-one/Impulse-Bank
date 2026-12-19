@@ -112,7 +112,7 @@ struct Renderer::Impl {
     PSO opaque, shadowPass, transparent, weapon, sky, film, hud, fracture, chips, dust;
     D3D12_VERTEX_BUFFER_VIEW vb{};
     std::vector<Resource> staging;
-    Impl(HWND hwnd,int width,int height,const PixelData& font,Stats& info):stats(info),w(width),h(height) {
+    Impl(HWND hwnd,int width,int height,const PixelData& font,Stats& info,FragmentPool& pool):stats(info),w(width),h(height) {
         DX(CreateDXGIFactory2(0,IID_PPV_ARGS(&factory)));
         for(UINT i=0;factory->EnumAdapterByGpuPreference(i,DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
                 IID_PPV_ARGS(&adapter))==S_OK;++i) {
@@ -130,6 +130,7 @@ struct Renderer::Impl {
             device.Reset();
         }
         if(!device) throw std::runtime_error("Impulse Bank requires a DirectX 12 GPU with DXR 1.1.");
+        loading(hwnd,22);
         D3D12_COMMAND_QUEUE_DESC q{};
         DX(device->CreateCommandQueue(&q,IID_PPV_ARGS(&queue)));
         DX(queue->GetTimestampFrequency(&frequency));
@@ -172,13 +173,41 @@ struct Renderer::Impl {
         s.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         s.Texture2D.MipLevels=1;
         device->CreateShaderResourceView(shadow.Get(),&s,handle(srv,0));
+        loading(hwnd,38);
         atlas=upload(font,2);
         art[0]=upload(loadArt(L"art/01-kinetic-catch-arena.png"),3);
         art[1]=upload(loadArt(L"art/02-railgun-pebble-discharge.png"),4);
         art[2]=upload(loadArt(L"art/03-proving-ground-vista.png"),5);
+        loading(hwnd,62);
         pipelines();
+        loading(hwnd,87);
         createGeometry();
-        submit(); idle(); staging.clear();
+        syncSites(pool);
+        loading(hwnd,100);
+        staging.clear();
+    }
+    // Transfer the heavy sites once during warm-up. Simulation ticks never
+    // wait on a readback and subsequent collisions belong entirely to Tier 1.
+    void syncSites(FragmentPool& pool) {
+        auto code=shader("proxiesCS");
+        D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+        d.pRootSignature=root.Get(); d.CS={code.data(),code.size()};
+        PSO generate;
+        DX(device->CreateComputePipelineState(&d,IID_PPV_ARGS(&generate)));
+        auto sites=buffer(sizeof(pool),gpuHeap,uavState);
+        auto cpu=buffer(sizeof(pool),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+        cmd->SetComputeRootSignature(root.Get());
+        cmd->SetComputeRootUnorderedAccessView(6,sites->GetGPUVirtualAddress());
+        cmd->SetPipelineState(generate.Get());
+        cmd->Dispatch(8,1,1);
+        barrier(sites,uavState,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd->CopyBufferRegion(cpu.Get(),0,sites.Get(),0,sizeof(pool));
+        submit();idle();
+        void* data;
+        DX(cpu->Map(0,nullptr,&data));
+        memcpy(pool.data(),data,sizeof(pool));
+        cpu->Unmap(0,nullptr);
+        stats.synced=true;
     }
     ~Impl() { if(event) CloseHandle(event); }
     void submit() {
@@ -544,8 +573,8 @@ struct Renderer::Impl {
         if(back) { sync(serial);saveImage(capture,back,w,h,pitch); }
     }
 };
-Renderer::Renderer(HWND hwnd,int width,int height,const PixelData& atlas) {
-    p=std::make_unique<Impl>(hwnd,width,height,atlas,stats);
+Renderer::Renderer(HWND hwnd,int width,int height,const PixelData& atlas,FragmentPool& pool) {
+    p=std::make_unique<Impl>(hwnd,width,height,atlas,stats,pool);
 }
 Renderer::~Renderer(){ if(p)try { p->idle(); } catch(...){} }
 void Renderer::draw(Frame frame,const Batch& world,const Batch& dynamic,const Batch& alpha,

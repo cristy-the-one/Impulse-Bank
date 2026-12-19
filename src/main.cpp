@@ -15,8 +15,35 @@ namespace ib {
 using Clock=std::chrono::steady_clock;
 using enum Screen;
 namespace fs=std::filesystem;
+void loading(HWND window,int percent) {
+    if(!IsWindowVisible(window))return;
+    RECT bounds;
+    GetClientRect(window,&bounds);
+    int x=bounds.right/2,y=bounds.bottom/2;
+    HDC dc=GetDC(window);
+    auto fill=[&](RECT r,COLORREF color) {
+        SetDCBrushColor(dc,color);
+        FillRect(dc,&r,(HBRUSH)GetStockObject(DC_BRUSH));
+    };
+    fill(bounds,RGB(8,17,25));
+    SetBkMode(dc,TRANSPARENT);
+    SetTextAlign(dc,TA_CENTER|TA_TOP);
+    HFONT font=CreateFontW(-42,0,0,0,900,TRUE,FALSE,0,DEFAULT_CHARSET,OUT_TT_PRECIS,
+        CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Arial Black");
+    auto prev=SelectObject(dc,font);
+    SetTextColor(dc,RGB(248,246,239));
+    TextOutW(dc,x,y-83,L"IMPULSE BANK",12);
+    SelectObject(dc,prev);DeleteObject(font);
+    fill({x-205,y,x+205,y+5},RGB(51,64,76));
+    fill({x-205,y,x-205+percent*410/100,y+5},RGB(255,112,30));
+    std::wstring label=std::wstring(percent<62?L"LOADING ARENA":L"PREPARING PIPELINES")+L"     /     "+std::to_wstring(percent)+L"%";
+    SetTextColor(dc,RGB(189,198,202));
+    TextOutW(dc,x,y+26,label.c_str(),int(label.size()));
+    ReleaseDC(window,dc);
+}
 struct Controls {
-    bool quit{},focused{},locked{},moved{};
+    bool quit{},focused{},locked{},moved{},lostFocus{},absolute{};
+    int lastX{},lastY{};
     bool held[256]{},pressed[256]{};
     int x{},y{},dx{},dy{};
     void key(unsigned vk,bool down) {
@@ -30,7 +57,7 @@ struct Controls {
     }
     void lock(HWND window,bool enable) {
         if(enable==locked)return;
-        locked=enable;
+        locked=enable;absolute=false;
         if(enable) {
             RECT rect{};
             GetClientRect(window,&rect);
@@ -48,7 +75,7 @@ LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM key,LPARAM param) {
         case WM_CLOSE:input.quit=true;return 0;
         case WM_SETFOCUS: input.focused=true;return 0;
         case WM_KILLFOCUS:
-            input.focused=false;
+            input.focused=false;input.lostFocus=true;
             input.lock(hwnd,false);input.clear();
             std::fill_n(input.held,256,false);return 0;
         case WM_KEYUP:case WM_KEYDOWN:input.key(UINT(key),msg==WM_KEYDOWN);return 0;
@@ -61,7 +88,17 @@ LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM key,LPARAM param) {
             RAWINPUT mouse{}; UINT size=sizeof(mouse);
             if(input.locked && GetRawInputData((HRAWINPUT)param,RID_INPUT,&mouse,&size,sizeof(RAWINPUTHEADER))==size
                &&mouse.header.dwType==RIM_TYPEMOUSE) {
-                input.dx+=mouse.data.mouse.lLastX;input.dy+=mouse.data.mouse.lLastY;
+                auto& m=mouse.data.mouse;
+                if(m.usFlags&MOUSE_MOVE_ABSOLUTE) {
+                    if(input.absolute) {
+                        input.dx+=MulDiv(m.lLastX-input.lastX,GetSystemMetrics(SM_CXSCREEN),65535);
+                        input.dy+=MulDiv(m.lLastY-input.lastY,GetSystemMetrics(SM_CYSCREEN),65535);
+                    }
+                    input.absolute=true;
+                    input.lastX=m.lLastX;input.lastY=m.lLastY;
+                } else {
+                    input.absolute=false; input.dx+=m.lLastX;input.dy+=m.lLastY;
+                }
             }
             break;
         }
@@ -119,7 +156,7 @@ struct Stage {
     }
 };
 struct Client {
-    Game game;
+    Game game{FragmentPool{}};
     Stage stage;
     Interface ui;
     Screen parent=Title;
@@ -132,7 +169,7 @@ struct Client {
     bool automated;
     double accumulator{};
     Client(HWND window,int w,int h,bool automated):
-        hwnd(window),hud(w,h),gpu(hwnd,w,h,hud.atlas),width(w),height(h),automated(automated) {
+        hwnd(window),hud(w,h),gpu(hwnd,w,h,hud.atlas,game.fragments),width(w),height(h),automated(automated) {
         hud.atlas.rgba.clear();hud.atlas.rgba.shrink_to_fit();
     }
     void show(Screen screen) {
@@ -154,12 +191,16 @@ struct Client {
         if(key['H'])ui.hidden=!ui.hidden;
         if(key[VK_F1])ui.hints=!ui.hints;
         if(key[VK_F3])ui.telemetry=!ui.telemetry;
+        if(key[VK_F4]) {ui.uncapped=!ui.uncapped;ui.telemetry=true;}
         if(key[VK_OEM_MINUS]||key[VK_OEM_PLUS]) {
             ui.sensitivity=std::clamp(ui.sensitivity+(key[VK_OEM_PLUS]?.0002f:-.0002f),.0004f,.006f);
             ui.telemetry=true;
         }
         auto screen=ui.screen;
-        if(!input.focused&&(screen==Play||screen==Demo)) {show(screen==Play?Pause:Title);return;}
+        bool lostFocus=input.lostFocus;
+        input.lostFocus=false;
+        if((!input.focused||lostFocus)&&(screen==Play||screen==Demo)) {show(screen==Play?Pause:Title);return;}
+        if(!input.focused)return;
         if(key[VK_ESCAPE]) {
             if(screen==Play)show(Pause);
             else if(screen==Pause)show(Play);
@@ -217,17 +258,15 @@ struct Client {
             }
             stage.animate(game,elapsed,float(width)/height);
         }
-        audio.update(game,play,ui.muted);
+        audio.update(game,play,ui.muted||!input.focused);
         auto& overlay=hud.draw(game,ui,gpu.stats,stage.effects);
         gpu.draw(stage.frame,stage.world,stage.dynamic,stage.alpha,stage.hand,overlay,capture);
         game.events.clear();
-        if(play&&game.s.won&&!automated)show(Won);
+        if(play&&game.s.won&&!automated)show(ui.screen==Demo?Title:Won);
     }
     void run() {
         RAWINPUTDEVICE mouse{1,2,0,hwnd};
         if(!RegisterRawInputDevices(&mouse,1,sizeof(mouse)))throw std::runtime_error("Cannot register mouse input");
-        ShowWindow(hwnd,SW_SHOW);
-        SetForegroundWindow(hwnd);
         timeBeginPeriod(1);
         auto previous=Clock::now();
         while(!input.quit) {
@@ -246,12 +285,72 @@ struct Client {
             render(elapsed);
             if(!input.focused)Sleep(80);
             else if(ui.screen!=Play && ui.screen!=Demo)Sleep(13);
+            else if(!ui.uncapped) {
+                // Wait before polling the next input sample, never after it.
+                const auto deadline=now+std::chrono::microseconds(6944);
+                auto remain=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-Clock::now()).count();
+                if(remain>1)Sleep(DWORD(remain-1));
+                while(Clock::now()<deadline)SwitchToThread();
+            }
         }
         input.lock(hwnd,false);
         timeEndPeriod(1);
     }
+    void verifyControls() {
+        // Drive this private window's input handlers. No system input injection,
+        // cursor capture, foreground change or audible output during the check.
+        ui.muted=true;
+        auto require=[](bool pass,const char* msg) { if(!pass)throw std::runtime_error(msg); };
+        auto press=[&](UINT vk) {
+            procedure(hwnd,WM_KEYDOWN,vk,0);
+            procedure(hwnd,WM_KEYUP,vk,0);
+            controls();input.clear();
+        };
+        procedure(hwnd,WM_SETFOCUS,0,0);
+        press(VK_DOWN);press(VK_RETURN);render(0);
+        require(ui.screen==Guide,"Field manual selection failed");
+        press(VK_ESCAPE);
+        procedure(hwnd,WM_MOUSEMOVE,0,MAKELPARAM(width/6,height*55/100));
+        procedure(hwnd,WM_LBUTTONDOWN,0,0);
+        procedure(hwnd,WM_LBUTTONUP,0,0);
+        controls();input.clear();
+        require(ui.screen==Play&&!pending.fire,"Start button leaked into combat");
+        for(int i=0;i<140;i++)render(dt);
+        procedure(hwnd,WM_RBUTTONDOWN,0,0);
+        procedure(hwnd,WM_RBUTTONUP,0,0);
+        controls();input.clear();
+        render(dt*.5f);render(dt*.5f);
+        require(game.s.bank.power()>3000,"Missed a buffered mouse catch");
+        procedure(hwnd,WM_KILLFOCUS,0,0);
+        procedure(hwnd,WM_SETFOCUS,0,0);
+        controls();input.clear();
+        require(ui.screen==Pause,"Focus loss failed to pause");
+        press(VK_RETURN);
+        require(ui.screen==Play,"Resume failed");
+        procedure(hwnd,WM_KEYDOWN,'W',0);
+        bool jumped=false;
+        for(int t=0;t<270 && !game.s.checkpoint;t++) {
+            if(!jumped&&game.s.player.pos.z>6) { press(VK_SPACE);jumped=true; }
+            controls();input.clear();render(dt);
+        }
+        procedure(hwnd,WM_KEYUP,'W',0);
+        require(jumped&&game.s.checkpoint==1,"Keyboard surf failed");
+        press(VK_BACK);render(dt);
+        require(game.s.checkpoint==1&&game.s.player.pos.z>=34,"Checkpoint retry failed");
+        gpu.wait();
+        const auto startTime=Clock::now();
+        press('R');render(dt);gpu.wait();
+        auto ms=std::chrono::duration<double,std::milli>(Clock::now()-startTime).count();
+        require(game.s.tick==1&&game.s.checkpoint==0&&game.s.bank.power()==0,"Full restart failed");
+        std::ofstream("controls.txt")<<"Menu, mouse catch, pause, recovery, keyboard surf and retry passed.\n"
+            <<"Restart input to GPU fence (ms) "<<ms<<"\n";
+        require(ms<150,"Restart took 150 ms or more");
+    }
     void verify(bool capture,double bootMs) {
         ui.muted=true;
+        const auto reference=fractureSites();
+        if(!gpu.stats.synced||memcmp(reference.data(),game.fragments.data(),sizeof(reference)))
+            throw std::runtime_error("GPU sites do not match the fixed-step CPU replay reference");
         if(capture) {
             for(auto screen:{Title,Guide,Pause}) {
                 show(screen);
@@ -286,6 +385,9 @@ struct Client {
             for(size_t i=0;i<gpuTimes.size();i++)samples<<gpuTimes[i]<<','<<frameTimes[i]<<'\n';
         }
         auto p99=[](std::vector<double>& t) { std::sort(t.begin(),t.end());return t[size_t(.99*(t.size()-1))]; };
+        double p99gpu=p99(gpuTimes),p99wall=p99(frameTimes);
+        bool meets=p99gpu<=9.5&&p99wall<=9.5&&gpu.stats.peakMiB>0&&gpu.stats.peakMiB<=11200000000./1048576.
+                   &&game.s.tick/total>=120 && bootMs<12000;
         std::ofstream out(capture?"capture.txt":"benchmark.txt");
         out<<std::fixed<<std::setprecision(3)
             <<"Impulse Bank  /  "<<gpu.stats.adapter<<"  /  "<<width<<" x "<<height<<" native\n"
@@ -293,19 +395,24 @@ struct Client {
             <<"Startup to ready (ms)   "<<bootMs<<"\n"
             <<"Frames                 "<<game.s.tick<<"\n"
             <<"Pillar fractures       "<<fractures<<"\n"
+            <<"Heavy site readback    "<<(gpu.stats.synced?"512 matched":"CPU fallback")<<"\n"
             <<"Time to render (s)     "<<total<<"\n"
             <<"Throughput (frames/s)  "<<game.s.tick/total<<"\n"
-            <<"GPU p99 (ms)           "<<p99(gpuTimes)<<"\n"
-            <<"Wall p99 (ms)          "<<p99(frameTimes)<<"\n"
+            <<"GPU p99 (ms)           "<<p99gpu<<"\n"
+            <<"Wall p99 (ms)          "<<p99wall<<"\n"
             <<"Peak local MiB sampled "<<gpu.stats.peakMiB<<"\n"
+            <<"Render budget check    "<<(capture?"not timed":(meets?"PASS":"FAIL"))<<"\n"
             <<"Hidden swap chain, one frame per physics tick, audio output muted.\n"
             <<"No monitor scanout, input latency or human listening measurement.\n";
+        if(!out)throw std::runtime_error("Cannot write benchmark report beside the executable");
+        if(!capture&&!meets)throw std::runtime_error("Render budget exceeded. See benchmark.txt");
     }
 };
 int launch(HINSTANCE instance,const std::string& args) {
     auto t=Clock::now();
     bool capture=args.find("--capture")!=std::string::npos;
-    bool automated=capture||args.find("--benchmark")!=std::string::npos;
+    bool checkControls=args.find("--check-controls")!=std::string::npos;
+    bool automated=capture||checkControls||args.find("--benchmark")!=std::string::npos;
     bool windowed=args.find("--windowed")!=std::string::npos;
     SetProcessDPIAware();
     wchar_t exe[32768];
@@ -323,9 +430,14 @@ int launch(HINSTANCE instance,const std::string& args) {
     auto hwnd=CreateWindowW(cls.lpszClassName,L"Impulse Bank",style,windowed?CW_USEDEFAULT:0,0,
         bounds.right-bounds.left,bounds.bottom-bounds.top,nullptr,nullptr,instance,nullptr);
     if(!hwnd)throw std::runtime_error("Could not create game window");
+    if(!automated) {
+        ShowWindow(hwnd,SW_SHOW);UpdateWindow(hwnd);
+        loading(hwnd,5);
+    }
     {
         auto client=std::make_unique<Client>(hwnd,w,h,automated);
-        if(automated)client->verify(capture,std::chrono::duration<double,std::milli>(Clock::now()-t).count());
+        if(checkControls)client->verifyControls();
+        else if(automated)client->verify(capture,std::chrono::duration<double,std::milli>(Clock::now()-t).count());
         else client->run();
     }
     DestroyWindow(hwnd);
@@ -341,7 +453,8 @@ int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPSTR args,int) {
     } catch(const std::exception& e) {
         ib::input.lock(nullptr,false);
         std::ofstream("error.log")<<e.what()<<'\n';
-        if(!strstr(args,"--capture")&&!strstr(args,"--benchmark"))MessageBoxA(nullptr,e.what(),"Impulse Bank",MB_ICONERROR);
+        if(!strstr(args,"--capture")&&!strstr(args,"--benchmark")&&!strstr(args,"--check-controls"))
+            MessageBoxA(nullptr,e.what(),"Impulse Bank",MB_ICONERROR);
     }
     if(SUCCEEDED(hr))CoUninitialize();
     return code;

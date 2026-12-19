@@ -56,11 +56,22 @@ struct State {
     int flow{}, checkpoint{}, kills{}, breaches{};
     bool dead{}, won{};
 };
+// At startup we prepare four banks of 128 heavy fracture sites. The GPU and
+// headless builds use the same integer stream, independent of presentation.
+struct Fragment {
+    Vec3 offset;
+    float mass, speed, lift, angle;
+    uint32_t seed;
+};
+using FragmentPool=std::array<Fragment,512>;
+static_assert(sizeof(Fragment)==32);
+FragmentPool fractureSites();
 class Game {
 public:
     State s;
+    FragmentPool fragments;
     std::vector<Event> events; // caller clears once per render
-    Game();
+    explicit Game(const FragmentPool& pool=fractureSites());
     void restart(); // full
     void retry(); // checkpoint
     void step(Input input);

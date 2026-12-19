@@ -126,6 +126,7 @@ void Hud::menu(const Game& game,const Interface& controls) {
         quad(menuX,892,menuW,72,amber);
         text("BACK",menuX+30,911,29,ink,0,2);
         text("ESC",menuX+392,915,21,ink,1,1);
+        text(controls.uncapped?"F4   Frame limit off":"F4   Frame limit 144 FPS",menuX+820,913,25,grey,1);
         return;
     }
     if(title) {
@@ -208,10 +209,10 @@ void Hud::inGame(const Game& game,const Interface& controls,const Stats& stats,c
     }
     if(controls.telemetry) {
         char buf[128];
-        snprintf(buf,sizeof(buf),"%3.0f FPS   GPU %.2f ms   %4.0f MiB   MOUSE %d%%",
-                 controls.fps,stats.gpuMs,stats.peakMiB,int(controls.sensitivity*50000+.5f));
-        quad(59-left,49-top,617,50,0xdc07111a);
-        text(buf,76-left,59-top,22,white,1);
+        snprintf(buf,sizeof(buf),"%3.0f FPS  %s  GPU %.2f ms  %4.0f MiB  MOUSE %d%%",
+                 controls.fps,controls.uncapped?"FREE":"144 MAX",stats.gpuMs,stats.peakMiB,int(controls.sensitivity*50000+.5f));
+        quad(59-left,49-top,646,50,0xdc07111a);
+        text(buf,76-left,59-top,21,white,1);
     }
     if(controls.screen==Screen::Demo) {
         quad(728,49-top,464,48,0xe107111a);
@@ -244,7 +245,7 @@ void Hud::inGame(const Game& game,const Interface& controls,const Stats& stats,c
     std::string hint;
     auto z=p.pos.z;
     if(z<9) {
-        if(!armed)hint="Stay on the pad and right-click as the block drops.";
+        if(!armed)hint="Right-click as the falling block enters the gold ring.";
         else if(z<4)hint="Look level. Hold W and jump at the striped edge.";
         else hint="SPACE    Jump now and keep moving forward.";
     } else if(z<34)hint="Ride the pull. Fire through the pillar as you land.";
