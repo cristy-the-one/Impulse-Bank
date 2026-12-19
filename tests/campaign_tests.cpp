@@ -107,6 +107,20 @@ int main() {
         assert(!g.s.dead&&g.s.checkpoint==1&&p.grounded);
     }
 
+    // Foundry armor reflects a centered shot at the speed threshold and
+    // an off-center shot even at maximum speed. A fast central hit kills.
+    for(float speed:{250.f,251.f,420.f}) {
+        g.load(3);
+        auto& slug=g.s.bodies[primaryCount-1];
+        slug={.kind=Slug,.pos={speed==420?1.2f:0.f,1.6f,43.5f},.vel={0,0,speed},
+              .half={.035f,.035f,.035f},.mass=.15f,.id=900,.active=true,.friendly=true};
+        g.step({});
+        bool reflected=false;
+        for(auto& e:g.events)if(e.cue==Deflect&&e.kind==Gyro)reflected=true;
+        if(speed==251)assert(!reflected&&!slug.active&&g.s.kills==1);
+        else assert(reflected&&g.s.kills==0&&slug.active&&slug.vel.z<0&&length(slug.vel)<speed);
+    }
+
     // Approach the receiving deck from below, then check a descent
     // across its surface. The brake rail must release above the lip.
     g.load(4);
@@ -118,6 +132,17 @@ int main() {
     rider.pos={0,50.02f,19};rider.vel={0,-4,0};
     g.step({});
     assert(rider.grounded&&rider.pos.y==50&&rider.pos.z>=18);
+
+    // Retrying halfway up the first return leg restores both the lift
+    // direction and the cleared Striker, leaving the full ascent playable.
+    g.load(4);
+    for(int i=0;i<1400&&rider.pos.y<75;++i)g.step(walkthrough(g));
+    assert(g.s.checkpoint==1&&rider.pos.y>=75);
+    g.retry();
+    assert(rider.grounded&&rider.pos.y==50&&rider.aim().z<-.99f);
+    assert(!g.s.bank.power()&&g.s.kills==1);
+    for(int i=0;i<8000&&!g.s.won&&!g.s.dead;++i)g.step(walkthrough(g));
+    assert(g.s.won&&g.s.checkpoint==8);
 
     // The flywheel can only be damaged while exposed, with a perfect
     // bank and a direct, correctly aimed counter-injection.
