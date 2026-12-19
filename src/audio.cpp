@@ -45,7 +45,8 @@ struct Source {
 };
 struct Frame {
     bool playing{}, muted{true}, reset{};
-    int flow{}, zone{};
+    int flow{}, zone{}, level{}, phase{};
+    float pressure{}, finale{}, elevator{}, brakePan{};
     float power{}, heat{}, speed{}, walk{}, windPan{}, wave{};
     Vec3 pull{};
     Source incoming{}, stasis{};
@@ -64,8 +65,11 @@ struct Frame {
             const float distance = length(v);
             return Source{unit((48-distance)/24) / (1 + .11f*distance), dot(right,norm(v))};
         };
-        zone = p.pos.z < 34 ? 0 : p.pos.z < 65 ? 1 : p.pos.z < 105 ? 2 : 3;
-        if (playing && !s.dead && !s.won) {
+        level = s.level;
+        zone = level ? 3+level : p.pos.z < 34 ? 0 : p.pos.z < 65 ? 1 : p.pos.z < 105 ? 2 : 3;
+        finale = s.finale>0?std::exp(-2.2f*s.finale):0;
+        if (playing && !s.dead && !s.won && !finale) {
+            if(level==5)pressure=unit(1-s.pulse/1.1f);
             flow = s.flowTime > 0 ? s.flow : 0;
             power = s.bank.power();
             heat = s.bank.heat;
@@ -81,12 +85,19 @@ struct Frame {
                     if (at.level > stasis.level) stasis = at;
                     continue;
                 }
-                if (b.kind==Kind::Wave && zone==3) {
+                if (b.kind==Kind::Boss && level==6)phase=std::clamp(3-b.hp,0,2);
+                if (b.kind==Kind::Wave && (zone==3||level==6)) {
                     float range = std::hypot(p.pos.x-b.pos.x,p.pos.z-b.pos.z);
                     wave = unit(1-std::abs(range-b.half.x)/7);
                 }
+                if(b.kind==Kind::Lift) {
+                    Source at = source(b.pos);
+                    float brake=at.level*unit(std::abs(b.vel.y)/15);
+                    if(brake>elevator){elevator=brake; brakePan=at.pan;}
+                }
                 if (b.kind != Kind::Block && b.kind != Kind::Pendulum &&
-                    b.kind != Kind::Shell && b.kind != Kind::Ram) continue;
+                    b.kind != Kind::Shell && b.kind != Kind::Ram && b.kind != Kind::Girder &&
+                    b.kind != Kind::Lift && b.kind != Kind::Striker && !(b.kind==Kind::Shard&&b.tier==1)) continue;
                 Source at = source(b.pos);
                 at.level *= unit(length(b.vel) / 10) * unit(2 - length(b.pos - p.eye()) / 8);
                 if (at.level > incoming.level) incoming = at;
@@ -168,8 +179,15 @@ struct Concrete {
         }
     };
     // Effective widths span the inner decks or the outer concrete ribs.
-    const Room rooms[4] = {{20,15.5f,39,.88f,.58f},{37,25,31,2.4f,.79f},
-                           {20,12.5f,40,1.58f,.68f},{37,22,37,2.18f,.76f}};
+    const Room rooms[10] = {
+        {20,15.5f,39,.88f,.58f},{37,25,31,2.4f,.79f},
+        {20,12.5f,40,1.58f,.68f},{37,22,37,2.18f,.76f},
+        // Atrium, open spillway, hard steel range, shaft, baffles and core.
+        // In the shaft, the first landing 50 m away returns a strong echo.
+        {22,22,62,1.92f,.65f},{61,46,89,1.56f,.29f},
+        {20,14,83,1.79f,.84f},{23,50,33,2.58f,.77f},
+        {14,13,24,.29f,.19f},{44,32,58,2.31f,.8f}
+    };
     std::array<float,131072> line{};
     int pos{}, zone{}, previous{};
     float blend{1}, low{}, high{};
@@ -297,6 +315,8 @@ struct Engine {
     Head head;
     Strikes voices;
     Oscillator coil, gyro, steel, bronze, turbine, shock, lock;
+    Oscillator rotor, drive, governor;
+    float spillL{},spillR{},brake{},brakePan{},pressure{},rpm{},running{};
     int drop{}, beat{}, untilBeat{}, gritTick{}, gritCount{}, foot{}, step{}, gravel{}, rollTick{};
     float gravelLevel{}, gravelPan{}, amp{}, frequency{38}, heat{}, master{};
     float rush{}, airL{}, airR{}, incoming{}, pass{}, tension{}, windPan{}, sourcePan{};
@@ -304,7 +324,7 @@ struct Engine {
     Stereo sweep;
     bool accent{};
 
-    void trigger(const Frame::Trigger& e) {
+    void trigger(const Frame::Trigger& e, int level) {
         auto& v = voices;
         const float g = e.at.level, p = e.at.pan;
         switch (e.cue) {
@@ -346,6 +366,17 @@ struct Engine {
         }
         case Cue::Break:
         case Cue::Kill:
+            if(level==6 && e.kind==Kind::Boss) {
+                // The flywheel fails in sectors, then the impeller winds down
+                // into a long high ring. The canyon bed goes quiet separately.
+                v.thump(39,.58f);
+                v.hiss(.82f,.72f,.41f);
+                for(int k=0;k<8;++k)
+                    v.metal(139+63*k,.17f-.012f*k,1.16f,(k%2?1.f:-1.f)*(.25f+k*.095f),.062f*k);
+                v.ring(987,.071f,3.8f,-.21f,.31f);
+                v.ring(989,.063f,3.7f,.21f,.33f);
+                break;
+            }
             v.thump(52,.78f*g,p);
             v.hiss(.81f*g,.36f,1.1f,p);
             if (e.cue==Cue::Kill) v.metal(223,.62f*g,1.7f,p);
@@ -360,7 +391,37 @@ struct Engine {
             if (e.kind == Kind::Block) {
                 v.thump(53,.52f*g,p);
                 v.hiss(.32f*g,.18f,.39f,p);
+                if(level==1) {
+                    v.metal(114,.27f*g,1.2f,p,.018f);
+                    v.metal(558,.14f*g,.33f,p,.076f);
+                }
+            } else if(e.kind==Kind::Girder) {
+                v.thump(47,.53f*g,p);
+                v.metal(162,.39f*g,1.53f,p,.052f);
             } else v.metal(328+e.value,.29f*g,.45f,p);
+            break;
+        case Cue::Pulse:
+            v.thump(31,.48f);
+            v.ring(46,.28f,.91f,0,.037f);
+            v.hiss(.52f,.051f,1.42f);
+            for(int k=0;k<5;++k)
+                v.metal(240+41*k,.089f,.56f,k%2?.72f:-.72f,.08f*k);
+            break;
+        case Cue::Deflect:
+            v.metal(2185,.34f*g,.78f,p);
+            v.metal(1673,.17f*g,.54f,-p,.041f);
+            break;
+        case Cue::Arrest:
+            drop=samples(.045f);
+            v.hiss(.49f,.65f,.14f);
+            v.thump(61,.41f,0,.028f);
+            v.metal(667,.11f,.86f,0,.05f);
+            break;
+        case Cue::Inject:
+            v.thump(55,.51f);
+            v.hiss(.53f,.31f,.33f);
+            v.metal(439,.19f,1.2f,p,.06f);
+            v.ring(109.8f,.14f,.58f,-p,.092f);
             break;
         case Cue::Clatter: {
             float t = .015f*(1+rng.noise());
@@ -369,7 +430,8 @@ struct Engine {
             break;
         }
         case Cue::Charge: {
-            float f = e.kind == Kind::Ram ? 117 : e.kind == Kind::Gyro ? 330 : 73;
+            float f = e.kind == Kind::Ram ? 117 : e.kind == Kind::Gyro ? 330 :
+                      e.kind == Kind::Hopper ? 204 : e.kind == Kind::Striker ? 463 : 73;
             v.hiss(.44f*g,.48f,.78f,p);
             for (int i=0; i<3; ++i)
                 v.metal(f*(1+.25f*i),g*(.28f+.14f*i),.52f,p,e.value*i*.38f);
@@ -423,6 +485,7 @@ struct Engine {
     }
 
     void details(const Frame& f) {
+        if(f.finale>0)return;
         rhythm(f.flow);
         if (f.walk > 1 && --foot <= 0) {
             float p = (step++ % 2) ? .17f : -.17f;
@@ -462,12 +525,66 @@ struct Engine {
     }
 
     Stereo atmosphere(const Frame& f) {
+        if(f.finale>0) {
+            float decay=f.finale;
+            float coast=rotor.tick(21+88*decay);
+            return Stereo{coast,coast}*(.079f*decay);
+        }
         float a = steel.tick(109.8f);
         float b = bronze.tick(110.3f);
         float c = turbine.tick(164.8f+.17f*b);
         approach(tension,f.flow*.25f,.00014f);
         Stereo x{.013f*a+.008f*b,.014f*b+.007f*a};
         x = x + Stereo{c,c}*(.007f+.022f*tension);
+        if(f.level) {
+            float level=approach(running,f.playing?1.f:0.f,.00018f);
+            float lfo=governor.tick(.19f);
+            switch(f.level) {
+            case 1: { // Hydraulic pump and slow beat between unloaded motors.
+                float pump=.018f*rotor.tick(54+.3f*lfo);
+                x=x+Stereo{pump,.76f*pump}*level;
+                break;
+            }
+            case 2: { // Broad falling-water bed with independent far banks.
+                float left=approach(spillL,rng.noise(),.072f);
+                float right=approach(spillR,rng.noise(),.055f);
+                float wash=.16f+.033f*lfo;
+                x=x*.46f+Stereo{wash*left,(.32f-wash)*right}*level;
+                break;
+            }
+            case 3: {
+                float rectifier=drive.tick(298+2*lfo);
+                float hiss=approach(spillL,rng.noise(),.23f);
+                x=x+Stereo{.011f*rectifier,.039f*hiss}*level;
+                break;
+            }
+            case 4: { // Magnetic brake pitch and pan follow the closest lift.
+                approach(brake,f.elevator,.00076f);
+                approach(brakePan,f.brakePan,.00048f);
+                float whine=drive.tick(108+489*brake);
+                float motor=rotor.tick(37+45*brake);
+                float rail=brake*(.052f*whine+.083f*motor+.091f*approach(spillL,rng.noise(),.29f));
+                x=x+Stereo{1-.66f*brakePan,1+.66f*brakePan}*(rail*level);
+                break;
+            }
+            case 5: {
+                approach(pressure,f.pressure,.00042f);
+                float tremor=rotor.tick(33+8*pressure);
+                float vibration=drive.tick(66+16*pressure);
+                float pulse=(.033f+.13f*pressure)*tremor+.039f*pressure*vibration;
+                x=x*.36f+Stereo{pulse,pulse}*level;
+                break;
+            }
+            case 6: {
+                float fundamental=approach(rpm,41.f+13*f.phase,.00011f);
+                float rotation=rotor.tick(fundamental);
+                float chatter=drive.tick(fundamental*3+.64f*lfo);
+                float pulse=.071f*rotation+.022f*chatter;
+                x=x+Stereo{pulse,pulse+.019f*chatter}*level;
+                break;
+            }
+            }
+        }
         approach(rush,unit((f.speed-4)/31),.00084f);
         approach(incoming,f.incoming.level,.002f);
         approach(windPan,f.windPan,.003f);
@@ -503,7 +620,10 @@ struct Mixer {
         targetHz = 38 + 57 * unit(std::log(std::max(500.f,f.power)/500) / std::log(70.f));
         float az = std::asin(std::clamp(f.pull.x,-1.f,1.f));
         targetDelay = (.0875f*hz/343.f)*(az+f.pull.x);
-        for (int i=0; i<f.count; ++i) engine.trigger(f.triggers[i]);
+        for (int i=0; i<f.count; ++i) {
+            if(f.finale>0 && f.triggers[i].cue==Cue::Win)continue;
+            engine.trigger(f.triggers[i],f.level);
+        }
     }
 
     void render(Stereo* output, int frames) {
@@ -615,14 +735,77 @@ void Audio::update(const Game& game, bool playing, bool muted) {
 }
 
 #ifdef IB_AUDIO_TEST
+#include "campaign_demo.hpp"
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <string>
 #include <string_view>
+
+// Export the same input-only run as the 30 Hz campaign capture. Count steps
+// directly because the final rotor animation continues after the game clock
+// stops. Each tier ends on its own complete video frame.
+static int campaignAudio() {
+    using namespace ib;
+    using namespace ib::sound;
+    constexpr int perTick=samples(dt),ticksPerFrame=4;
+    static_assert(perTick*ticksPerFrame*30==hz);
+    auto mixer=std::make_unique<Mixer>();
+    auto game=std::make_unique<Game>();
+    std::array<Stereo,perTick> buffer;
+    std::vector<int16_t> pcm;
+    for(int level=1;level<=6;++level) {
+        game->load(level);
+        int ticks=0,steps=0;
+        do {
+            if(!game->s.won) {
+                if(++steps>15000||game->s.dead) {
+                    std::cerr<<"Campaign audio replay failed on tier "<<level<<"\n";
+                    return 1;
+                }
+                game->events.clear();
+                game->step(walkthrough(*game));
+                Frame frame;
+                frame.read(game->s,game->events,true,false);
+                frame.reset=ticks==0;
+                mixer->submit(frame);
+            }
+            // Padding renders the previous mix's tail without retriggering
+            // the win cue. Ramp out over the last tick before the room reset.
+            mixer->render(buffer.data(),perTick);
+            bool fade=game->s.won && (ticks+1)%ticksPerFrame==0;
+            for(int i=0;i<perTick;++i) {
+                float gain=fade?32767.f*(perTick-1-i)/(perTick-1):32767.f;
+                pcm.push_back(int16_t(std::lround(buffer[i].l*gain)));
+                pcm.push_back(int16_t(std::lround(buffer[i].r*gain)));
+            }
+            ++ticks;
+        } while(!game->s.won||ticks%ticksPerFrame);
+        std::cout<<"Tier "<<level<<"  "<<steps<<" steps + "<<ticks-steps<<" tail ticks, "
+                 <<ticks/ticksPerFrame<<" video frames\n";
+    }
+
+    // Little-endian PCM16 RIFF/WAVE, two interleaved channels.
+    std::ofstream out("campaign.wav",std::ios::binary);
+    auto word=[&](uint16_t v){out.write(reinterpret_cast<const char*>(&v),2);};
+    auto dword=[&](uint32_t v){out.write(reinterpret_cast<const char*>(&v),4);};
+    uint32_t bytes=uint32_t(pcm.size()*sizeof(int16_t));
+    out.write("RIFF",4);dword(36+bytes);out.write("WAVEfmt ",8);dword(16);
+    word(1);word(2);dword(hz);dword(hz*4);word(4);word(16);
+    out.write("data",4);dword(bytes);
+    out.write(reinterpret_cast<const char*>(pcm.data()),bytes);
+    out.close();
+    if(!out) {
+        std::cerr<<"Cannot write campaign.wav in the working directory.\n";
+        return 1;
+    }
+    std::cout<<"campaign.wav  "<<pcm.size()/2<<" stereo frames at "<<hz<<" Hz\n";
+    return 0;
+}
 
 // Human listening check using the production output path. Never play sound
 // in CTest. First show the instructions and wait for an explicit start.
@@ -696,8 +879,9 @@ static int listeningTest() {
 
 int main(int argc, char** argv) {
     if (argc==2 && std::string_view(argv[1])=="--blind") return listeningTest();
+    if (argc==2 && std::string_view(argv[1])=="--campaign-audio") return campaignAudio();
     if (argc>1) {
-        std::cerr << "Run audio_tests [--blind]\n";
+        std::cerr << "Run audio_tests [--blind | --campaign-audio]\n";
         return 2;
     }
     // Offline signal checks do not open an audio device.
@@ -790,6 +974,52 @@ int main(int argc, char** argv) {
     f.reset=true;
     m->submit(f);
     check(energy(1).l==0 && m->engine.gravel==0,"silent hard reset");
+    // Verify that each campaign space uses its own response and that the
+    // machine-specific warnings come directly from simulation state.
+    *s={};
+    for(int level=1;level<=6;++level) {
+        s->level=level;
+        f.read(*s,{},true,false);
+        check(f.zone==level+3,"campaign room routing");
+        f.reset=true;
+        m->submit(f);
+        check(energy(24).l>0,"audible campaign ambience");
+    }
+    float liftEcho=lateEnergy(7),vaultEcho=lateEnergy(8);
+    check(liftEcho>1e-6f&&liftEcho>100*vaultEcho,"baffles absorb the shaft's long return");
+    auto& machine=s->bodies.front();
+    s->level=4;
+    machine.active=true;
+    machine.kind=Kind::Lift;
+    machine.pos={2,eyeHeight,0};
+    machine.vel={0,18,0};
+    f.read(*s,{},true,false);
+    check(f.elevator>.72f&&f.brakePan>.99f,"lift brakes track the passing weight");
+    s->level=5;
+    s->pulse=.2f;
+    f.read(*s,{{Cue::Pulse}},true,false);
+    check(f.pressure>.8f,"seismic pre-roll");
+    f.reset=true;
+    m->submit(f);
+    check(energy(40).l>10,"seismic impulse");
+    s->level=6;
+    machine.kind=Kind::Boss;
+    for(int hp=3;hp>0;--hp) {
+        machine.hp=hp;
+        f.read(*s,{},true,false);
+        check(f.phase==3-hp,"flywheel speed follows phase");
+    }
+    s->finale=dt;
+    f.read(*s,{{Cue::Inject},{Cue::Kill,{},{},420,Kind::Boss}},true,false);
+    f.reset=true;
+    m->submit(f);
+    auto shear=energy(20);
+    s->finale=3.19f;
+    f.read(*s,{},true,false);
+    m->submit(f);
+    energy(300);
+    auto quiet=energy(20);
+    check(shear.l>10&&quiet.l<.0005f*shear.l,"rotor failure decays into silence");
     std::printf("Audio OK | left %.1f dB, right %.1f dB | 1 s fracture stress mix %.2f ms\n",
         10*std::log10(left.l/left.r),10*std::log10(right.r/right.l),ms);
 }

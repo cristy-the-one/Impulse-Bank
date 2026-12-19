@@ -47,6 +47,7 @@ struct Fx {
     float age; // seconds, up to 2.4 s
 };
 void buildArena(Batch& world);
+void buildRange(Batch& world,int level);
 void buildFrame(Batch& dynamic, Batch& transparent, Batch& gauntlet, const Game& game,
                 const View& view, const std::vector<Fx>& effects);
 }

@@ -415,6 +415,8 @@ void buildArena(Batch& world) {
     for(float z : {67.f,68.f,101.f,102.f,110.f,111.f}) arrow(m.offset({0,3,z}),1.68f);
 }
 
+#include "range_architecture.inl"
+
 namespace {
 
 void testMass(Model m, bool pillar, float height, float width) {
@@ -563,10 +565,10 @@ void gyro(Model m, const Body& b, float t) {
     }
 }
 
-void colossus(Model m, const Body& b, float t) {
+void colossus(Model m, const Body& b, float spin, bool failed) {
     bool exposed=b.state==2;
     float tension=b.state==1?clamp01(1-b.timer/1.3f):0;
-    Finish signal=exposed?light(0xffca50,4):light(0xff430f,1.3f+6*tension);
+    Finish signal=failed?black:exposed?light(0xffca50,4):light(0xff430f,1.3f+6*tension);
     // The flywheel is cradled between heavy split pylons. Hinged press hammers
     // lift during lock-in, then drop as the shock front leaves the machine.
     m.box({0,1.82f,.62f},{6.2f,9.1f,3.8f},graphite);
@@ -630,6 +632,7 @@ void colossus(Model m, const Body& b, float t) {
     for(int i=0;i<3;++i) {
         m.box({.73f*(i-1),2.58f,-1.45f},{.52f,2.23f,.61f},i<b.hp?signal:black);
     }
+    if(failed)return;
     auto hub=m.offset({0,-3,0});
     hub.disc({},Z,3.64f,4.03f,gunmetal);
     hub.disc({0,0,-2.09f},Z,3.25f,.53f,graphite);
@@ -645,7 +648,7 @@ void colossus(Model m, const Body& b, float t) {
         auto tooth=hub.roll({},tau*i/24);
         tooth.box({0,3.33f,-2.09f},{.49f,.55f,.49f},i%2?zinc:yellow);
         tooth.disc({0,3.31f,-2.36f},Z,.125f,.14f,black);
-        auto clutch=hub.roll({},tau*i/24+t*(4-b.hp));
+        auto clutch=hub.roll({},tau*i/24+spin);
         clutch.box({0,2.61f,-2.49f},{.41f,.6f,.43f},copper);
         clutch.box({0,exposed?1.87f:1.43f,-2.88f},{.37f,exposed?.76f:1.54f,.46f},
                    exposed?yellow:Finish{0x5d686d});
@@ -816,8 +819,11 @@ void containment(Model fx, Vec3 pos, float r, float t) {
     }
 }
 
-void field(Model fx, const Body& b, const View& view, bool selectable, float time) {
+#include "range_machines.inl"
+
+void field(Model fx, const Body& b, const View& view, bool selectable, const State& s) {
     using enum Kind;
+    float time=s.time;
     Vec3 p=b.pos;
     float d=length(p-view.eye);
     if(b.stasis>0) {
@@ -828,11 +834,12 @@ void field(Model fx, const Body& b, const View& view, bool selectable, float tim
     Vec3 dir=norm(b.vel);
     if(b.kind==Block) {
         if(b.state==1) return;
-        Vec3 pad={p.x,b.home.y-11.93f,p.z};
-        fx.ring(pad,Y,1.58f,light(0xff7816,3,.56f+.34f*std::sin(time*20)));
+        Vec3 pad={p.x,s.level?.073f:b.home.y-11.93f,p.z};
+        if(s.level!=1||b.home.z!=12)
+            fx.ring(pad,Y,1.58f,light(0xff7816,3,.56f+.34f*std::sin(time*20)));
         if(length(b.vel)<1.5f) return;
         for(float s : {-1.f,1.f}) for(float h : {-1.f,1.f}) {
-            Vec3 edge=p+Vec3{s*1.04f,0,h*1.04f};
+            Vec3 edge=p+Vec3{s*(b.half.x+.04f),0,h*(b.half.z+.04f)};
             fx.bar(edge,edge+Y*1.78f,.019f,light(0xffc674,2,.56f));
         }
     }
@@ -845,6 +852,8 @@ void field(Model fx, const Body& b, const View& view, bool selectable, float tim
             }
         }
     }
+    if(b.kind==Gyro && s.level && d<40)
+        fx.ring(p+forward(b.yaw,0)*1.34f+Y*.14f,forward(b.yaw,0),.48f,light(0xffb455,2.4f,.83f));
     if(b.kind==Gyro && b.state==1) {
         // Stop the sight line short of the near plane, even as the player
         // moves through the locked heading during the one-second wind-up.
@@ -856,14 +865,25 @@ void field(Model fx, const Body& b, const View& view, bool selectable, float tim
         }
         fx.ring(p,forward(b.yaw,0),1.42f+.66f*b.timer,light(0xff5422,2,.5f));
     }
-    if(b.kind==Boss && b.state==1) {
+    if(b.kind==Boss && b.state==1 && !s.finale) {
         float r=.74f+b.timer*5.2f;
-        filament(fx,{0,3.15f,129},Y,r,.086f,light(0xff540f,3,.86f),72,time,tau,true);
+        filament(fx,p-Vec3{0,8.85f,3},Y,r,.086f,light(0xff540f,3,.86f),72,time,tau,true);
+    }
+    if(b.kind==Boss && b.state==2 && s.level==6 && !s.finale) {
+        Vec3 clutch=p-Vec3{0,3,3.4f};
+        filament(fx,clutch,Z,2.1f,.07f,light(0xffdd66,4,.78f),72,-time*2,tau,true);
+        filament(fx,clutch,Z,1.16f+.15f*std::sin(time*10),.044f,light(0xfffaeb,4,.86f),48);
+    }
+    if((b.kind==Shard||b.kind==Shell)&&b.tier==1&&!b.friendly&&length(b.vel)>1) {
+        fx.bar(p,p-dir*1.84f,.07f,light(0xff4920,5,.83f));
+        filament(fx,p,dir,.64f,.038f,light(0xffce48,5,.94f),48,time*3,tau,true);
+        fx.ring(p,dir,.7f,light(0xff9d42,4,.77f));
     }
     if(length(b.vel)<1.5f || (b.kind==Shard && !selectable)) return;
     float r=std::max(.21f,b.half.x*1.28f);
     Vec3 lead=p+dir*(b.half.x+.059f);
-    if(b.kind==Block || b.kind==Shell || b.kind==Pendulum || b.kind==Ram) {
+    if(b.kind==Block || b.kind==Shell || b.kind==Pendulum || b.kind==Ram ||
+       b.kind==Girder || (b.kind==Lift&&b.vel.y>0)) {
         fx.ring(lead,dir,r,light(0xffcd6c,2,selectable?.78f:.48f));
         fx.ring(lead-dir*.18f,dir,r*1.06f,light(0xfffae7,2,.22f));
     }
@@ -875,20 +895,39 @@ void field(Model fx, const Body& b, const View& view, bool selectable, float tim
     }
 }
 
-void renderBody(Model m, Model fx, const Body& b, float t, const View& view, bool target) {
+void renderBody(Model m, Model fx, const Body& b, const State& s, const View& view, bool target) {
     using enum Kind;
+    float t=s.time;
     Model local=m.offset(b.pos);
     float distance=length(view.eye-b.pos);
     switch(b.kind) {
         case Block: case Pillar:
-            if(distance<51) testMass(local,b.kind==Pillar,b.half.y*2,b.half.x*2);
+            if(b.kind==Block&&s.level)dropTower(m,fx,b,s.level,t);
+            if(b.kind==Pillar&&s.level==5)resonator(local,t,s.pulse);
+            else if(distance<51) {
+                local.z*=b.half.z/b.half.x;
+                testMass(local,b.kind==Pillar,b.half.y*2,b.half.x*2);
+            }
             else local.box({},b.half*2,cast);
             break;
-        case Pendulum: pendulum(m,b.pos); break;
+        case Pendulum:
+            if(s.level==2)surgeWeight(m,b);
+            else pendulum(m,b.pos);
+            break;
+        case Hopper: mortarHopper(m.turn(b.pos,b.yaw),fx,b,t,view); break;
+        case Lift: if(distance<84)brakeCarriage(m,fx,b,t); break;
+        case Girder: craneGirder(m,fx,b,t); break;
+        case Striker: if(distance<92)striker(m,fx,b,t); break;
         case Gyro: gyro(m.turn(b.pos,b.yaw),b,t); break;
         case Ram: ramRig(m.turn(b.pos,b.yaw),b,t); break;
-        case Boss: colossus(local,b,t); break;
-        case Gate: gate(local); break;
+        case Boss:
+            colossus(local,b,s.level==6?s.spin:t*(4-b.hp),s.finale>0);
+            if(s.finale>0)rotorFailure(local,fx,b.pos-Y*3,s.finale,s.spin);
+            break;
+        case Gate:
+            if(s.level)gateLock(local,b,t,0);
+            else gate(local);
+            break;
         case Slug: case Shell: {
             float r=b.half.x;
             bool round=b.kind==Shell;
@@ -903,7 +942,7 @@ void renderBody(Model m, Model fx, const Body& b, float t, const View& view, boo
         }
         case Shard:
             local.turn({},b.yaw).roll({},b.yaw*.82f).mesh(Mesh::Chip,{},X*(b.half.x*2),
-                Y*(b.half.y*2),Z*(b.half.z*2),b.friendly?lamp:(b.id%3?concrete:cast));
+                Y*(b.half.y*2),Z*(b.half.z*2),b.friendly?lamp:b.tier==1?light(0xffb534,3):(b.id%3?concrete:cast));
             if(distance<6.4f && b.state!=1 && !b.friendly && length(b.vel)>1.5f)
                 fx.bar(b.pos,b.pos-norm(b.vel)*.27f,.019f,light(0xffc257,3,.78f));
             break;
@@ -918,7 +957,7 @@ void renderBody(Model m, Model fx, const Body& b, float t, const View& view, boo
             break;
         }
     }
-    if(b.kind!=Wave && b.kind!=Slug && b.kind!=Gate) field(fx,b,view,target,t);
+    if(b.kind!=Wave && b.kind!=Slug && b.kind!=Gate) field(fx,b,view,target,s);
 }
 
 // Transients are stateless functions of the simulation event and its age.
@@ -936,7 +975,7 @@ void burst(Model fx, Vec3 p, uint32_t seed, float age, float speed, int count, u
     }
 }
 
-void discharge(Model fx, const Fx& effect, Vec3 muzzle, const View& view, const std::vector<Fx>& recent) {
+void discharge(Model fx, const Fx& effect, Vec3 muzzle, const View& view, const std::vector<Fx>& recent,int level) {
     const Event& e=effect.event;
     float age=effect.age;
     if(age>=.31f || length(e.dir)<.1f) return;
@@ -955,7 +994,7 @@ void discharge(Model fx, const Fx& effect, Vec3 muzzle, const View& view, const 
         if(std::abs(v)>.001f) distance=std::min(distance,((v>0?h:l)-a)/v);
     };
     clip(e.pos.x,e.dir.x,-10,10);
-    clip(e.pos.y,e.dir.y,e.pos.z<65?0.f:3.f,25);
+    clip(e.pos.y,e.dir.y,level?-12.f:e.pos.z<65?0.f:3.f,level==4?428.f:25.f);
     clip(e.pos.z,e.dir.z,-5,142);
     Vec3 end=e.pos+e.dir*std::max(distance,.1f);
     if(std::min(dot(start-view.eye,view.dir),dot(end-view.eye,view.dir))<.42f) return;
@@ -978,7 +1017,7 @@ void discharge(Model fx, const Fx& effect, Vec3 muzzle, const View& view, const 
     }
 }
 
-void transient(Model fx, const Fx& effect, Vec3 muzzle, const View& view, const std::vector<Fx>& recent) {
+void transient(Model fx, const Fx& effect, Vec3 muzzle, const View& view, const std::vector<Fx>& recent,int level) {
     const Event& e=effect.event;
     float age=effect.age;
     if(age>=.71f) return;
@@ -992,14 +1031,46 @@ void transient(Model fx, const Fx& effect, Vec3 muzzle, const View& view, const 
             }
             burst(fx,p,e.id,age,7,48,0xffd166);
             break;
-        case Cue::Fire: discharge(fx,effect,muzzle,view,recent); break;
+        case Cue::Fire: discharge(fx,effect,muzzle,view,recent,level); break;
+        case Cue::Inject: {
+            Vec3 core=p-Z*.38f;
+            float fade=clamp01(1-age/.41f);
+            if(fade>0) {
+                fx.pipe(muzzle,core,.045f*fade,light(0xffedb6,8,fade));
+                fx.pipe(muzzle,core,.128f*fade,light(0xffb129,5,.45f*fade));
+                for(int k=1;k<=8;++k)
+                    fx.ring(muzzle+(core-muzzle)*(k/8.f),Z,.28f*k*fade,light(0xffedcf,5,.85f*fade));
+            }
+            burst(fx,core,e.id,age,22,121,0xffcb53);
+            break;
+        }
+        case Cue::Deflect: {
+            Vec3 hit=p-e.dir*1.31f;
+            burst(fx,hit,e.id,age,8,32,0xff9f22);
+            if(age<.21f) {
+                Vec3 normal=norm(Vec3{-e.dir.x,.56f,-e.dir.z});
+                Vec3 skip=e.dir-normal*(2*dot(e.dir,normal));
+                fx.bar(hit,hit+skip*(.48f+age*.63f*e.value),.035f,light(0xffb32d,5,1-age/.21f));
+            }
+            break;
+        }
+        case Cue::Pulse:
+            if(age<.51f)filament(fx,p+Y*.21f,Y,.42f+age*38,.12f,
+                light(0xff7c18,2,.75f*(1-age/.51f)),80);
+            break;
+        case Cue::Arrest:
+            if(age<.49f)fx.ring(p-Y*.17f,Y,.32f+age*11,light(0xffdb82,4,.81f*(1-age/.49f)));
+            burst(fx,p,e.id,age,11,52,0xffefa0);
+            break;
         case Cue::Vent: case Cue::Overheat:
             if(age<.31f) fx.ring(p+Y*.15f,Y,.21f+age*14,
                 light(e.cue==Cue::Vent?0x52d2ff:0xff450b,4,1-age/.31f));
             burst(fx,p,e.id,age,9,38,0xffd166);
             break;
         case Cue::Hit: case Cue::Break: case Cue::Kill:
-            if(e.kind==Kind::Block) {
+            if(e.kind==Kind::Gate&&level==1) {
+                burst(fx,{0,1.65f,p.z-.6f},e.id,age,14,80,0xffc777);
+            } else if(e.kind==Kind::Block) {
                 if(age<.35f)
                     fx.ring(p-Y*.93f,Y,1+age*4.6f,light(0xffedc9,1,.42f*(1-age/.35f)));
             } else {
@@ -1028,11 +1099,40 @@ void buildFrame(Batch& dynamic, Batch& transparent, Batch& gauntlet, const Game&
     const Body* target=game.catchTarget();
     for(uint32_t slot=0;slot<game.s.bodies.size();++slot) {
         const Body& body=game.s.bodies[slot];
-        if(!body.active)continue;
+        if(!body.active&&body.kind==Kind::Gate&&game.s.level==1) {
+            for(const auto& e:effects)if(e.age<.62f && e.event.cue==Cue::Hit&&e.event.id==body.id) {
+                dynamic.startBody(slot,body.id);
+                gateLock(world.offset(body.pos),body,game.s.time,e.age);
+                break;
+            }
+            continue;
+        }
+        if(!body.active&&!(game.s.finale>0&&body.kind==Kind::Boss))continue;
+        if(game.s.finale>0&&(body.kind==Kind::Wave||body.kind==Kind::Shell))continue;
         dynamic.startBody(slot,body.id);
-        renderBody(world,fx,body,game.s.time,view,&body==target);
+        if(game.s.finale>0&&body.kind==Kind::Shard) {
+            // Gameplay freezes on the final injection. Settle the remaining
+            // airborne fragments instead of freezing an explosion in midair.
+            Body fragment=body;
+            float t=game.s.finale;
+            fragment.pos+=body.vel*std::min(t,.37f)-Y*(10.5f*t*t);
+            fragment.pos.y=std::max(fragment.pos.y,body.half.y);
+            fragment.tier=0;
+            fragment.stasis=0;
+            fragment.vel={};
+            renderBody(world,fx,fragment,game.s,view,false);
+        } else renderBody(world,fx,body,game.s,view,&body==target);
+    }
+    if(game.s.level==4||game.s.level==5) {
+        dynamic.startBody(uint32_t(game.s.bodies.size()),0);
+        for(const auto& b:game.s.bodies)if(b.kind==Kind::Striker)
+            strikerMount(world,b,game.s.level);
+    }
+    if(game.s.level==6) {
+        dynamic.startBody(uint32_t(game.s.bodies.size()),0);
+        damFace(world,game.s);
     }
     Vec3 emitter=capacitor(gauntlet,game.s,view,effects);
-    for(const Fx& effect:effects) transient(fx,effect,emitter,view,effects);
+    for(const Fx& effect:effects) transient(fx,effect,emitter,view,effects,game.s.level);
 }
 } // namespace ib
