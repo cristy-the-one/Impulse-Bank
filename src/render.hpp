@@ -34,6 +34,7 @@ struct Frame {
     Vec3 point{}, radiance{};
     Rupture breaks[4]{};
     uint32_t sample{}; // one-based benchmark frame, zero during interactive play
+    int level{};
 };
 class Renderer {
 public:

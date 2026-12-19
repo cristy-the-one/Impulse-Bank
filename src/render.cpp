@@ -55,6 +55,16 @@ static PixelData loadArt(const wchar_t* name) {
 static void saveImage(const std::string& path, Resource src,int w,int h,int pitch) {
     BYTE* bytes;
     DX(src->Map(0,nullptr,(void**)&bytes));
+    if(path=="-") {
+        HANDLE pipe=GetStdHandle(STD_OUTPUT_HANDLE);
+        DWORD written=0;
+        DWORD size=DWORD(w*h*4);
+        bool ok=GetFileType(pipe)==FILE_TYPE_PIPE&&pitch==w*4&&
+            WriteFile(pipe,bytes,size,&written,nullptr)&&written==size;
+        src->Unmap(0,nullptr);
+        if(!ok)throw std::runtime_error("Campaign recording requires a raw RGBA output pipe");
+        return;
+    }
     BITMAPFILEHEADER f{0x4d42, DWORD(54+w*h*4),0,0,54};
     BITMAPINFOHEADER b{40,w,-h,1,32,BI_RGB,DWORD(w*h*4)};
     std::ofstream out(path,std::ios::binary);
@@ -89,9 +99,10 @@ struct Constants {
     Rupture breaks[4];
     temporal::Constants temporal;
     float step,slab,prevSlab,clearField;
-    Vec3 wind; float spare;
+    Vec3 wind; float level;
+    float fieldBase,previousBase,padding[2];
 };
-static_assert(sizeof(Constants)==368);
+static_assert(sizeof(Constants)==384);
 struct BufferedFrame {
     ComPtr<ID3D12CommandAllocator> commands;
     ComPtr<ID3D12CommandAllocator> computeCommands;
@@ -131,7 +142,7 @@ struct Renderer::Impl {
     Resource vectors, resolved, hudless, overlay;
     Resource volume[2];
     UINT fieldIndex{};
-    float previousTime=-1,previousSlab{};
+    float previousTime=-1,previousSlab{},previousBase{};
     PSO advection;
     bool depthReadable{},prepareSR{};
     PSO prepass, opaque, shadowPass, transparent, weapon, sky, film, hud, fracture, chips, dust;
@@ -392,7 +403,7 @@ struct Renderer::Impl {
             // are never sampled, including when a checkpoint rewinds time.
             cmd->Dispatch(16,8,8);
             barrier(volume[next],uavState,fieldRead);
-            previousSlab=frame.slab;previousTime=frame.time;
+            previousSlab=frame.slab;previousTime=frame.time;previousBase=frame.fieldBase;
             fieldIndex=next;
             ++stats.volumeUpdates;
         }
@@ -644,6 +655,9 @@ struct Renderer::Impl {
             c.clearField=motion.reset||previousTime<0||f.time<previousTime;
             c.step=std::clamp(f.time-previousTime,0.f,.05f);
             c.prevSlab=previousSlab;
+            c.level=float(f.level);
+            c.fieldBase=f.level==4?std::floor(v.eye.y*.5f)*2-6:-2;
+            c.previousBase=previousBase;
             c.slab=std::clamp(std::floor((v.eye.z+8)*.8f)-16.f,0.f,96.f);
             if(!c.clearField&&c.step>0)c.wind=(v.eye-motion.previous.eye)/c.step;
             memcpy(b.mapped,&c,sizeof(c));

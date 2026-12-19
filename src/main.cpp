@@ -1,5 +1,6 @@
 #include "audio.hpp"
 #include "demo.hpp"
+#include "campaign_demo.hpp"
 #include "hud.hpp"
 #include <objbase.h>
 #include <timeapi.h>
@@ -9,12 +10,51 @@
 #include <fstream>
 #include <numeric>
 #include <iomanip>
+#include <sstream>
 #include <stdexcept>
+#include <cstdlib>
 
 namespace ib {
 using Clock=std::chrono::steady_clock;
 using enum Screen;
 namespace fs=std::filesystem;
+// Progress is per Windows user. Automated runs use an isolated in-memory
+// profile and never read or write personal records.
+struct Progress {
+    fs::path file;
+    void read(Interface& ui) {
+        const wchar_t* root=_wgetenv(L"LOCALAPPDATA");
+        if(!root||!*root)return;
+        file=fs::path(root)/L"Impulse Bank"/L"campaign-v1.txt";
+        std::ifstream input(file);
+        decode(input,ui);
+    }
+    static void decode(std::istream& input,Interface& ui) {
+        std::string header;
+        int level=0;
+        std::array<uint32_t,6> times{};
+        if(!(input>>header>>level)||header!="K-RANGE-04"||level<1||level>6)return;
+        for(auto& time:times)if(!(input>>time)||time>120*86400)return;
+        ui.resumeLevel=level;
+        ui.best=times;
+    }
+    static void encode(std::ostream& out,const Interface& ui) {
+        out<<"K-RANGE-04 "<<ui.resumeLevel<<'\n';
+        for(auto time:ui.best)out<<time<<'\n';
+    }
+    void write(const Interface& ui) const {
+        if(file.empty())return;
+        std::error_code ec;
+        fs::create_directories(file.parent_path(),ec);
+        if(ec)return;
+        auto pending=file;
+        pending+=L".tmp";
+        std::ofstream out(pending);
+        encode(out,ui);
+        out.close();
+        if(out)MoveFileExW(pending.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+    }
+};
 void loading(HWND window,int percent) {
     if(!IsWindowVisible(window))return;
     RECT bounds;
@@ -115,8 +155,17 @@ struct Stage {
     std::vector<Fx> effects;
     float kick{},speed{};
     int count{};
-    Stage() { buildArena(world); }
+    int loaded=-1;
+    Stage() { select(0); }
+    void select(int level) {
+        if(loaded==level)return;
+        world.clear();
+        if(level)buildRange(world,level);
+        else buildArena(world);
+        loaded=level;
+    }
     void reset(const State& state) {
+        select(state.level);
         frame={};effects.clear();count=0;kick=speed=0;
         // A checkpoint can already contain destroyed pillars. Restore settled rubble.
         for(auto& b:state.bodies) if(b.id&&b.kind==Kind::Pillar&&!b.active&&count<4)
@@ -144,7 +193,7 @@ struct Stage {
         }
         Vec3 right=forward(p.yaw+pi/2,0),aim=p.aim();
         frame.view={p.eye(),right,cross(aim,right),aim,(72+kick)*pi/180,aspect};
-        frame.time=s.time;frame.flash=0;frame.kick=kick/14;
+        frame.level=s.level;frame.time=s.time;frame.flash=0;frame.kick=kick/14;
         frame.point=p.eye()+aim*.5f;
         frame.radiance=Vec3{1.8f,1.05f,.24f}*std::min(1.f,s.bank.power()/25000);
         for(auto& b:s.bodies) if(b.active&&b.id==s.bank.source&&b.stasis>0) {
@@ -156,6 +205,10 @@ struct Stage {
             frame.point=fx.event.pos+fx.event.dir*(fx.event.cue==Cue::Fire?std::min(fx.age*fx.event.value,7.f):0);
             frame.radiance=Vec3{4,41,74}*std::exp(-fx.age*11);
         }
+        if(s.finale>0) {
+            frame.point={0,6,38};
+            frame.radiance=Vec3{1850,1210,380}*std::exp(-s.finale*4.8f);
+        }
         buildFrame(dynamic,alpha,hand,game,frame.view,effects);
     }
 };
@@ -163,6 +216,7 @@ struct Client {
     Game game{FragmentPool{}};
     Stage stage;
     Interface ui;
+    Progress progress;
     Screen parent=Title;
     Input pending;
     HWND hwnd;
@@ -175,6 +229,7 @@ struct Client {
     Client(HWND window,int w,int h,bool automated,VideoSettings video):
         hwnd(window),hud(w,h),gpu(hwnd,w,h,hud.atlas,game.fragments,video),width(w),height(h),automated(automated) {
         hud.atlas.rgba.clear();hud.atlas.rgba.shrink_to_fit();
+        if(!automated)progress.read(ui);
         stage.animate(game,0,float(width)/height);
         if(gpu.stats.video.active.upscale!=Upscale::Native) {
             gpu.begin(false);
@@ -196,6 +251,26 @@ struct Client {
         audio.reset();
         show(screen);
     }
+    void launchTier(int level,bool preview=false) {
+        game.load(level);
+        if(level&&!preview) {
+            ui.resumeLevel=level;
+            progress.write(ui);
+        }
+        start(preview?Demo:Play);
+    }
+    void endDemo() {
+        show(game.s.level?Levels:Title);
+        if(game.s.level)ui.selected=game.s.level-1;
+    }
+    void finishTier() {
+        int level=game.s.level;
+        auto& best=ui.best.at(level-1);
+        if(!best||game.s.tick<best)best=game.s.tick;
+        ui.resumeLevel=level%6+1;
+        progress.write(ui);
+        show(Won);
+    }
     void controls() {
         auto& key=input.pressed;
         if(key['T'])ui.timer=!ui.timer;
@@ -211,7 +286,10 @@ struct Client {
         auto screen=ui.screen;
         bool lostFocus=input.lostFocus;
         input.lostFocus=false;
-        if((!input.focused||lostFocus)&&(screen==Play||screen==Demo)) {show(screen==Play?Pause:Title);return;}
+        if((!input.focused||lostFocus)&&(screen==Play||screen==Demo)) {
+            if(screen==Play)show(Pause);else endDemo();
+            return;
+        }
         if(!input.focused)return;
         if(key[VK_F2]&&(screen==Play||screen==Title||screen==Pause||screen==Graphics)) {
             if(screen==Graphics)show(parent);
@@ -222,6 +300,7 @@ struct Client {
             if(screen==Play)show(Pause);
             else if(screen==Pause)show(Play);
             else if(screen==Guide||screen==Graphics)show(parent);
+            else if(screen==Demo)endDemo();
             else if(screen==Title)input.quit=true;
             else show(Title);
             return;
@@ -238,11 +317,12 @@ struct Client {
             pending.grab|=key[VK_RBUTTON];pending.vent|=key['Q'];
             return;
         }
-        int rows=screen==Guide?1:screen==Won?2:screen==Graphics?4:5;
+        int rows=screen==Guide?1:screen==Won?3:screen==Graphics?4:screen==Levels?7:screen==Title?6:5;
         int hover=hud.hover(float(input.x),float(input.y),screen);
         if(input.moved&&hover>=0)ui.selected=hover;
         if(key[VK_UP]||key['W'])ui.selected=(ui.selected+rows-1)%rows;
         if(key[VK_DOWN]||key['S'])ui.selected=(ui.selected+1)%rows;
+        if(screen==Levels&&key['D']&&ui.selected<6){launchTier(ui.selected+1,true);return;}
         if(key[VK_LBUTTON]&&hover>=0)ui.selected=hover;
         else if(!key[VK_RETURN]&&!key[VK_SPACE]&&
                 !(screen==Graphics&&ui.selected<3&&(key[VK_LEFT]||key[VK_RIGHT])))return;
@@ -261,11 +341,18 @@ struct Client {
         }
         if(screen==Guide)show(parent);
         else if(screen==Won) {
-            if(ui.selected==0)start(Play);else show(Title);
+            if(ui.selected==0)launchTier(game.s.level%6+1);
+            else if(ui.selected==1)launchTier(game.s.level);
+            else show(Title);
+        } else if(screen==Levels) {
+            if(ui.selected==6)show(Title);
+            else launchTier(ui.selected+1);
         } else if(ui.selected==1||ui.selected==3) {parent=screen;show(ui.selected==1?Guide:Graphics);}
         else if(screen==Title) {
-            if(ui.selected==4)input.quit=true;
-            else start(ui.selected==0?Play:Demo);
+            if(ui.selected==5)input.quit=true;
+            else if(ui.selected==2){show(Levels);ui.selected=ui.resumeLevel-1;}
+            else if(ui.selected==4)launchTier(0,true);
+            else launchTier(ui.resumeLevel);
         } else if(screen==Pause) {
             if(ui.selected==2)start(Play);
             else show(ui.selected==0?Play:Title);
@@ -278,7 +365,7 @@ struct Client {
             accumulator+=elapsed;
             while(accumulator>=dt) {
                 uint32_t previous=game.s.tick;
-                game.step(ui.screen==Demo?demo(game):pending);
+                game.step(ui.screen==Demo?(game.s.level?walkthrough(game):demo(game)):pending);
                 pending.jump=pending.grab=pending.fire=pending.vent=false;
                 accumulator-=dt;
                 if(game.s.tick<previous) {
@@ -295,7 +382,10 @@ struct Client {
         auto& overlay=hud.draw(game,ui,gpu.stats,stage.effects);
         gpu.draw(stage.frame,stage.world,stage.dynamic,stage.alpha,stage.hand,overlay,capture);
         game.events.clear();
-        if(play&&game.s.won&&!automated)show(ui.screen==Demo?Title:Won);
+        if(play&&game.s.won) {
+            if(ui.screen==Play)finishTier();
+            else if(!automated)endDemo();
+        }
     }
     void run() {
         RAWINPUTDEVICE mouse{1,2,0,hwnd};
@@ -349,8 +439,11 @@ struct Client {
         procedure(hwnd,WM_LBUTTONDOWN,0,0);
         procedure(hwnd,WM_LBUTTONUP,0,0);
         controls();input.clear();
-        require(ui.screen==Play&&!pending.fire,"Start button leaked into combat");
-        for(int i=0;i<140;i++)render(dt);
+        require(ui.screen==Play&&game.s.level==1&&!pending.fire,"Start button leaked into combat");
+        procedure(hwnd,WM_KEYDOWN,'W',0);
+        while(game.s.tick<100) {controls();input.clear();render(dt);}
+        procedure(hwnd,WM_KEYUP,'W',0);controls();input.clear();
+        while(!game.catchTarget()&&game.s.tick<240)render(dt);
         procedure(hwnd,WM_RBUTTONDOWN,0,0);
         procedure(hwnd,WM_RBUTTONUP,0,0);
         controls();input.clear();
@@ -363,21 +456,42 @@ struct Client {
         press(VK_RETURN);
         require(ui.screen==Play,"Resume failed");
         procedure(hwnd,WM_KEYDOWN,'W',0);
-        bool jumped=false;
-        for(int t=0;t<270 && !game.s.checkpoint;t++) {
+        bool jumped=false,stepped=false;
+        for(int t=0;t<360 && !game.s.checkpoint;t++) {
             if(!jumped&&game.s.player.pos.z>6) { press(VK_SPACE);jumped=true; }
+            if(!stepped&&game.s.stepped) {press(VK_SPACE);stepped=true;}
             controls();input.clear();render(dt);
         }
         procedure(hwnd,WM_KEYUP,'W',0);
-        require(jumped&&game.s.checkpoint==1,"Keyboard surf failed");
+        require(jumped&&stepped&&game.s.checkpoint==1,"Keyboard shrapnel stepping failed");
         press(VK_BACK);render(dt);
-        require(game.s.checkpoint==1&&game.s.player.pos.z>=34,"Checkpoint retry failed");
+        require(game.s.checkpoint==1&&game.s.player.pos.z>=16,"Checkpoint retry failed");
         gpu.wait();
         const auto startTime=Clock::now();
         press('R');render(dt);gpu.wait();
         auto ms=std::chrono::duration<double,std::milli>(Clock::now()-startTime).count();
         require(game.s.tick==1&&game.s.checkpoint==0&&game.s.bank.power()==0,"Full restart failed");
-        std::ofstream("controls.txt")<<"Menu, mouse catch, pause, recovery, keyboard surf and retry passed.\n"
+        press(VK_ESCAPE);press(VK_UP);press(VK_RETURN);
+        require(ui.screen==Title,"Return to menu failed");
+        press(VK_DOWN);press(VK_DOWN);press(VK_RETURN);press(VK_DOWN);
+        require(ui.screen==Levels&&ui.selected==1,"Tier selection failed");
+        press('D');render(dt);
+        require(ui.screen==Demo&&game.s.level==2,"Walkthrough selection failed");
+        press(VK_ESCAPE);press(VK_RETURN);
+        require(ui.screen==Play&&game.s.level==2&&game.s.tick==0,"Direct tier start failed");
+        Interface records=ui;
+        records.best={843,1074,1985,4147,2461,3133};
+        std::stringstream profile;
+        Progress::encode(profile,records);
+        Interface restored;
+        Progress::decode(profile,restored);
+        require(restored.resumeLevel==2&&restored.best==records.best,"Campaign progress failed to round-trip");
+        for(auto bad:{"K-RANGE-04 5 1 2","K-RANGE-04 7 0 0 0 0 0 0","OLD 1 0 0 0 0 0 0"}) {
+            std::istringstream malformed(bad);
+            Progress::decode(malformed,restored);
+            require(restored.resumeLevel==2&&restored.best==records.best,"Accepted an invalid campaign profile");
+        }
+        std::ofstream("controls.txt")<<"Menu, mouse catch, pause, recovery, stepping, retry, tier selection and records passed.\n"
             <<"Restart input to GPU fence (ms) "<<ms<<"\n";
         require(ms<150,"Restart took 150 ms or more");
     }
@@ -442,6 +556,73 @@ struct Client {
         require(v.maxMultiplier==maxMultiplier,"Frame Generation support changed during swap-chain recreation");
         out<<"Graphics menu, runtime mode changes and gameplay passed. Hidden window, no generated frame count test.\n";
         require(bool(out),"Cannot write graphics.txt");
+    }
+    void verifyCampaign(bool capture,bool record,VideoSettings requested) {
+        ui.muted=true;
+        std::ofstream out(record?"recording.txt":capture?"campaign-captures.txt":"campaign.txt");
+        auto& v=gpu.stats.video;
+        out<<gpu.stats.adapter<<"    "<<width<<" x "<<height<<"    "<<(capture||record?"Capture":"Unpaced replay")<<"\n";
+        out<<"tier,frames,seconds,render_fps,gpu_p99_ms,wall_p99_ms,peak_local_mib,kills,breaches,checkpoints\n";
+        procedure(hwnd,WM_SETFOCUS,0,0);
+        auto enter=[&] {
+            procedure(hwnd,WM_KEYDOWN,VK_RETURN,0);
+            procedure(hwnd,WM_KEYUP,VK_RETURN,0);
+            controls();input.clear();
+        };
+        if(capture) {
+            render(0,"range-title.bmp");show(Levels);ui.selected=3;
+            render(0,"range-select.bmp");show(Title);
+        }
+        bool meets=true;
+        constexpr int moments[6][6]={
+            {1,176,248,303,410,690},{1,160,262,440,735,892},
+            {1,267,476,964,1428,1632},{1,206,282,447,915,3960},
+            {1,371,667,973,1710,1960},{1,499,705,1030,2860,3160}};
+        for(int level=1;level<=6;level++) {
+            enter();
+            if(ui.screen!=Play||game.s.level!=level)throw std::runtime_error("Tier progression failed");
+            auto& timings=gpu.stats.timings;
+            timings.assign(16000,{});
+            std::vector<double> wall,deviceTimes;
+            auto started=Clock::now(),last=started;
+            auto before=v.evaluations;
+            for(int i=1;i<=int(timings.size())&&!game.s.won;++i) {
+                if(game.s.dead)throw std::runtime_error("Campaign route failed on tier "+std::to_string(level));
+                pending=walkthrough(game);
+                std::string file;
+                if(capture)for(int moment:moments[level-1])if(i==moment)
+                    file="tier-"+std::to_string(level)+"-"+std::to_string(i)+".bmp";
+                // Emit the first frame of each group, including the final
+                // partial group. The optional WAV export pads the same way.
+                if(record&&i%4==1)file="-";
+                stage.frame.sample=i;
+                render(dt,file);
+                auto now=Clock::now();
+                wall.push_back(std::chrono::duration<double,std::milli>(now-last).count());
+                last=now;
+            }
+            gpu.wait();
+            const double seconds=std::chrono::duration<double>(Clock::now()-started).count();
+            stage.frame.sample=0;
+            if(ui.screen!=Won||!game.s.won||!ui.best[level-1]||ui.resumeLevel!=level%6+1)
+                throw std::runtime_error("Tier failed to register a clear");
+            if(v.active.upscale!=requested.upscale||(requested.upscale!=Upscale::Native&&v.evaluations-before!=wall.size()))
+                throw std::runtime_error("Campaign lost the selected reconstruction mode");
+            for(size_t i=0;i<wall.size();++i) {
+                double ms=std::accumulate(timings[i].begin(),timings[i].end(),0.);
+                if(!(ms>0))throw std::runtime_error("Missing campaign timing");
+                deviceTimes.push_back(ms);
+            }
+            auto p99=[](auto& values){std::sort(values.begin(),values.end());return values[size_t(.99*(values.size()-1))];};
+            double gpuTime=p99(deviceTimes),wallTime=p99(wall),fps=wall.size()/seconds;
+            out<<level<<','<<wall.size()<<','<<seconds<<','<<fps<<','<<gpuTime<<','<<wallTime<<','<<gpu.stats.peakMiB
+               <<','<<game.s.kills<<','<<game.s.breaches<<','<<game.s.checkpoint<<std::endl;
+            meets=meets&&fps>=120&&gpuTime<=9.5&&wallTime<=9.5&&gpu.stats.peakMiB<=11200000000./1048576.;
+            render(0,capture?"tier-"+std::to_string(level)+"-clear.bmp":"");
+        }
+        out<<"All six tiers passed. Budget "<<(capture||record?"untimed":meets?"PASS":"FAIL")<<"\n";
+        if(!out)throw std::runtime_error("Cannot write campaign report");
+        if(!capture&&!record&&!meets)throw std::runtime_error("Campaign render budget exceeded");
     }
     void verify(bool capture,double bootMs,VideoSettings requested,bool visible,bool requireReflex) {
         ui.muted=true;
@@ -559,10 +740,12 @@ struct Client {
 int launch(HINSTANCE instance,const std::string& args) {
     auto t=Clock::now();
     bool capture=args.find("--capture")!=std::string::npos;
+    bool record=args.find("--record-campaign")!=std::string::npos;
+    bool campaign=record||args.find("--capture-campaign")!=std::string::npos||args.find("--check-campaign")!=std::string::npos;
     bool checkControls=args.find("--check-controls")!=std::string::npos;
     bool checkGraphics=args.find("--check-graphics")!=std::string::npos;
     bool prewarm=args.find("--prewarm")!=std::string::npos;
-    bool automated=capture||checkControls||checkGraphics||prewarm||args.find("--benchmark")!=std::string::npos;
+    bool automated=campaign||capture||checkControls||checkGraphics||prewarm||args.find("--benchmark")!=std::string::npos;
     bool visible=automated&&!checkControls&&!checkGraphics&&!prewarm&&args.find("--visible")!=std::string::npos;
     bool windowed=args.find("--windowed")!=std::string::npos;
     bool fourK=args.find("--4k")!=std::string::npos;
@@ -584,8 +767,8 @@ int launch(HINSTANCE instance,const std::string& args) {
     cls.hbrBackground=(HBRUSH)GetStockObject(BLACK_BRUSH);
     RegisterClassW(&cls);
     DWORD style=windowed?WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX:WS_POPUP;
-    int w=automated?(capture?1600:2560):windowed?1280:GetSystemMetrics(SM_CXSCREEN);
-    int h=automated?(capture?900:1440):windowed?720:GetSystemMetrics(SM_CYSCREEN);
+    int w=automated?(capture||record?1600:2560):windowed?1280:GetSystemMetrics(SM_CXSCREEN);
+    int h=automated?(capture||record?900:1440):windowed?720:GetSystemMetrics(SM_CYSCREEN);
     if(fourK&&automated){ w=3840;h=2160; }
     RECT bounds{0,0,w,h}; AdjustWindowRect(&bounds,style,FALSE);
     auto hwnd=CreateWindowW(cls.lpszClassName,L"Impulse Bank",style,windowed?CW_USEDEFAULT:0,0,
@@ -606,6 +789,7 @@ int launch(HINSTANCE instance,const std::string& args) {
             if(!report||(!stats.psoHits&&!stats.psoSaves)||(stats.psoMisses&&!stats.psoSaves))
                 throw std::runtime_error("Incomplete pipeline cache. Check write permissions and driver support.");
         }
+        else if(campaign)client->verifyCampaign(capture,record,video);
         else if(checkGraphics)client->verifyGraphics(args.find("--require-streamline")!=std::string::npos);
         else if(checkControls)client->verifyControls();
         else if(automated)client->verify(capture,bootMs,
@@ -625,7 +809,7 @@ int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPSTR args,int) {
     } catch(const std::exception& e) {
         ib::input.lock(nullptr,false);
         std::ofstream("error.log")<<e.what()<<'\n';
-        if(!strstr(args,"--capture")&&!strstr(args,"--benchmark")&&!strstr(args,"--check-")&&!strstr(args,"--prewarm"))
+        if(!strstr(args,"--capture")&&!strstr(args,"--benchmark")&&!strstr(args,"--check-")&&!strstr(args,"--prewarm")&&!strstr(args,"--record-campaign"))
             MessageBoxA(nullptr,e.what(),"Impulse Bank",MB_ICONERROR);
     }
     if(SUCCEEDED(hr))CoUninitialize();

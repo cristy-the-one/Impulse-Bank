@@ -17,7 +17,8 @@ cbuffer Frame : register(b0) {
     float2 jitterNdc; float2 invRenderSize;
     float4 previousAges;
     float fieldStep,slab,previousSlab,clearField;
-    float3 playerVelocity; float fieldPad;
+    float3 playerVelocity; float level;
+    float fieldBase,previousBase;float2 padding;
 };
 cbuffer Draw : register(b1) { uint first; uint mode; };
 struct Obj {
@@ -40,9 +41,9 @@ SamplerState linearClamp : register(s0);
 
 // World-space velocity (m/s) and suspended dust. The two FP16 volumes
 // cover the full arena. Only the nearby 32 depth slices are live each step.
-static const float3 volumeMin=float3(-12,-2,-8),volumeSize=float3(24,16,160);
-float4 sampleField(float3 p,float start) {
-    float3 uv=(p-volumeMin)/volumeSize;
+static const float3 volumeSize=float3(24,16,160);
+float4 sampleField(float3 p,float start,float baseY) {
+    float3 uv=(p-float3(-12,baseY,-8))/volumeSize;
     float z=uv.z*128-start;
     // Keep the entire trilinear footprint inside the last written slab.
     if(z<.5||z>31.5||any(uv.xy<0)||any(uv.xy>1))return 0;
@@ -51,11 +52,11 @@ float4 sampleField(float3 p,float start) {
 [numthreads(8,8,4)]
 void advectionCS(uint3 cell:SV_DispatchThreadID) {
     cell.z+=(uint)slab;
-    float3 p=volumeMin+(cell+.5)*volumeSize/float3(128,64,128);
+    float3 p=float3(-12,fieldBase,-8)+(cell+.5)*volumeSize/float3(128,64,128);
     float4 advected=0;
     if(!clearField) {
-        float3 v=sampleField(p,previousSlab).xyz;
-        advected=sampleField(p-v*fieldStep,previousSlab);
+        float3 v=sampleField(p,previousSlab,previousBase).xyz;
+        advected=sampleField(p-v*fieldStep,previousSlab,previousBase);
     }
     float3 flow=advected.xyz*exp(-1.9*fieldStep);
     float density=advected.w*exp(-1.35*fieldStep);
@@ -97,7 +98,7 @@ float3 linearColor(uint rgb) {
 static const float3 sun=normalize(float3(-.53,.81,.26));
 static const float3 horizontal=normalize(cross(float3(0,1,0),sun)), vertical=cross(sun,horizontal);
 float3 sunClip(float3 pos) {
-    float3 offset=pos-float3(0,6,floor(eye.z*4)*.25+15);
+    float3 offset=pos-float3(0,level==4?floor(eye.y*4)*.25+8:6,floor(eye.z*4)*.25+(level==4?0:15));
     return float3(dot(offset,horizontal)/39,dot(offset,vertical)/52,.5-dot(offset,sun)/165);
 }
 float visibility(float3 pos) {
@@ -196,7 +197,7 @@ float3 air(float3 color,float3 world,float3 ray,float distance,float jitter) {
         float3 pointOnRay=eye+ray*(optical*(i+jitter)*.125);
         float illumination=visibility(pointOnRay);
         lit+=illumination;
-        if(i%2==0)dust+=sampleField(pointOnRay,slab).w*(.27+.73*illumination);
+        if(i%2==0)dust+=sampleField(pointOnRay,slab,fieldBase).w*(.27+.73*illumination);
     }
     float fog=1-exp(-distance*.005-max(-world.y,0)*.058);
     float shaft=.00024*lit*optical*(1+3*pow(saturate(dot(ray,sun)),5));
@@ -389,7 +390,8 @@ float3 trajectory(float3 origin,float3 offset,float3 velocity,float age) {
         q+=velocity*t; q.y-=10.5*t*t;
         age-=t; velocity.xz*=.65; velocity.y=(21*t-velocity.y)*.32;
     }
-    q.xz=clamp(q.xz,float2(-9.85,origin.z<50?34:65),float2(9.85,105));
+    float farLimit=level==3?90:level==5?112:level==6?58:105;
+    q.xz=clamp(q.xz,float2(-9.85,level>0?-5:(origin.z<50?34:65)),float2(9.85,farLimit));
     return q;
 }
 [numthreads(64,1,1)]
@@ -490,7 +492,8 @@ Quad dustVS(uint vid:SV_VertexID,uint id:SV_InstanceID) {
     p.y+=sin(time*.33+r.z*160)*.5;
     p.z+=round((eye.z-p.z)/34)*34;
     p.x+=sin(time*.52+r.y*80);
-    p+=sampleField(p,slab).xyz*.23;
+    if(level==4)p.y+=round((eye.y-p.y)/14)*14;
+    p+=sampleField(p,slab,fieldBase).xyz*.23;
     float2 off=float2(vid==1||vid==2||vid==4?1:-1,vid==2||vid>=4?1:-1);
     Quad q;
     q.pos=project(p+(right*off.x+up*off.y)*(.002+r.x*.012));
