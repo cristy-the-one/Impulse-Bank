@@ -1,0 +1,9 @@
+/tmp/
+/build*/
+/out/
+/dist/
+/impulse-bank-spec.zip
+/impulse-bank-spec/IMPULSE_BANK_REQUIREMENTS.pdf
+/.vs/
+*.user
+*.log
