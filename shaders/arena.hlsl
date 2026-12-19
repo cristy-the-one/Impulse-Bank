@@ -16,6 +16,8 @@ cbuffer Frame : register(b0) {
     float3 previousDir; uint temporalActive;
     float2 jitterNdc; float2 invRenderSize;
     float4 previousAges;
+    float fieldStep,slab,previousSlab,clearField;
+    float3 playerVelocity; float fieldPad;
 };
 cbuffer Draw : register(b1) { uint first; uint mode; };
 struct Obj {
@@ -32,7 +34,50 @@ Texture2D<float> sunDepth : register(t2);
 Texture2D<float4> image : register(t3);
 Texture2D<float4> atlas : register(t4);
 Texture2D<float4> plates[3] : register(t5);
+Texture3D<float4> field : register(t10);
+RWTexture3D<float4> nextField : register(u1);
 SamplerState linearClamp : register(s0);
+
+// World-space velocity (m/s) and suspended dust. The two FP16 volumes
+// cover the full arena. Only the nearby 32 depth slices are live each step.
+static const float3 volumeMin=float3(-12,-2,-8),volumeSize=float3(24,16,160);
+float4 sampleField(float3 p,float start) {
+    float3 uv=(p-volumeMin)/volumeSize;
+    float z=uv.z*128-start;
+    // Keep the entire trilinear footprint inside the last written slab.
+    if(z<.5||z>31.5||any(uv.xy<0)||any(uv.xy>1))return 0;
+    return field.SampleLevel(linearClamp,uv,0)*saturate(min(z-.5,31.5-z)*.5);
+}
+[numthreads(8,8,4)]
+void advectionCS(uint3 cell:SV_DispatchThreadID) {
+    cell.z+=(uint)slab;
+    float3 p=volumeMin+(cell+.5)*volumeSize/float3(128,64,128);
+    float4 advected=0;
+    if(!clearField) {
+        float3 v=sampleField(p,previousSlab).xyz;
+        advected=sampleField(p-v*fieldStep,previousSlab);
+    }
+    float3 flow=advected.xyz*exp(-1.9*fieldStep);
+    float density=advected.w*exp(-1.35*fieldStep);
+    float3 wake=p-eye;
+    float strength=saturate(1-dot(wake,wake)*.16);
+    flow+=clamp(playerVelocity,-38,38)*(fieldStep*1.6*strength);
+    float3 pulse=p-source;
+    float energy=flash*saturate(1-dot(pulse,pulse)/36);
+    flow+=pulse*(fieldStep*energy*32);
+    density+=fieldStep*energy*4;
+    [unroll]for(int i=0;i<4;i++) {
+        Rupture r=ruptures[i];
+        if(r.seed==0||r.age>.45)continue;
+        float3 d=p-r.pos;
+        float radius=length(d);
+        float shell=saturate(1-abs(radius-1-16*r.age)*.65)*(1-r.age/.45);
+        flow+=(d/max(.25,radius)+.26*r.dir)*shell*fieldStep*71;
+        density+=shell*fieldStep*8;
+    }
+    flow.y+=density*fieldStep*1.6;
+    nextField[cell]=float4(clamp(flow,-18,18),saturate(density));
+}
 
 float hash(float2 p) {
     float3 a=frac(p.xyx*float3(.1031,.103,.0973));
@@ -146,14 +191,17 @@ float3 bounce(float3 origin,float3 direction,float limit,out float distance) {
 }
 float3 air(float3 color,float3 world,float3 ray,float distance,float jitter) {
     float optical=min(distance,62);
-    float lit=0;
+    float lit=0,dust=0;
     [unroll] for(int i=0;i<8;i++) {
         float3 pointOnRay=eye+ray*(optical*(i+jitter)*.125);
-        lit+=visibility(pointOnRay);
+        float illumination=visibility(pointOnRay);
+        lit+=illumination;
+        if(i%2==0)dust+=sampleField(pointOnRay,slab).w*(.27+.73*illumination);
     }
     float fog=1-exp(-distance*.005-max(-world.y,0)*.058);
     float shaft=.00024*lit*optical*(1+3*pow(saturate(dot(ray,sun)),5));
-    return lerp(color,float3(.38,.47,.56),fog)+float3(1,.87,.64)*shaft;
+    color=lerp(color,float3(.38,.47,.56),fog)+float3(1,.87,.64)*shaft;
+    return lerp(color,float3(.82,.77,.66),min(.45,.012*optical*dust));
 }
 [earlydepthstencil]
 Surface surfacePS(VOut f) {
@@ -442,7 +490,7 @@ Quad dustVS(uint vid:SV_VertexID,uint id:SV_InstanceID) {
     p.y+=sin(time*.33+r.z*160)*.5;
     p.z+=round((eye.z-p.z)/34)*34;
     p.x+=sin(time*.52+r.y*80);
-    p+=normalize(p-source)*flash*1.6;
+    p+=sampleField(p,slab).xyz*.23;
     float2 off=float2(vid==1||vid==2||vid==4?1:-1,vid==2||vid>=4?1:-1);
     Quad q;
     q.pos=project(p+(right*off.x+up*off.y)*(.002+r.x*.012));

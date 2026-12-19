@@ -86,6 +86,8 @@ public:
         struct {
             Part<ID3D12RootSignature*> root;
             Part<D3D12_SHADER_BYTECODE> ms,ps;
+            // Explicit topology must match the driver's serialized pipeline.
+            Part<D3D12_PRIMITIVE_TOPOLOGY_TYPE> topology;
             Part<D3D12_BLEND_DESC> blend;
             Part<D3D12_RASTERIZER_DESC> raster;
             Part<D3D12_DEPTH_STENCIL_DESC> depth;
@@ -97,6 +99,7 @@ public:
             {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,d.pRootSignature},
             {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,code},
             {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,d.PS},
+            {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,d.PrimitiveTopologyType},
             {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,d.BlendState},
             {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,d.RasterizerState},
             {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,d.DepthStencilState},

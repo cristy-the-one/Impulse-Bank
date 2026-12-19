@@ -456,7 +456,9 @@ struct Client {
         }
         start(Demo);
         std::vector<double> gpuTimes,frameTimes;
-        std::vector<std::array<double,4>> passTimes;
+        auto& passTimes=gpu.stats.timings;
+        passTimes.resize(4800);
+        frameTimes.reserve(passTimes.size());
         int fractures=0;
         auto start=Clock::now(),last=start;
         for(int tick=1;tick<=4800&&!game.s.won;tick++) {
@@ -472,17 +474,20 @@ struct Client {
             }
             bool save=capture&&(tick==1||tick==143||tick==175||tick==248||tick==285||tick==425||
                 tick==576||tick==655||tick==1000||tick==1250||tick==1450||tick==1610);
+            stage.frame.sample=tick;
             render(dt,save?"tick-"+std::to_string(tick)+".bmp":"");
             auto now=Clock::now();
-            if(tick>2) {
-                gpuTimes.push_back(gpu.stats.gpuMs);
-                passTimes.push_back(gpu.stats.passMs);
-                frameTimes.push_back(std::chrono::duration<double,std::milli>(now-last).count());
-            }
+            frameTimes.push_back(std::chrono::duration<double,std::milli>(now-last).count());
             last=now;fractures=stage.count;
         }
         gpu.wait();
         double total=std::chrono::duration<double>(Clock::now()-start).count();
+        stage.frame.sample=0;
+        for(size_t i=0;i<frameTimes.size();++i) {
+            double elapsed=std::accumulate(passTimes[i].begin(),passTimes[i].end(),0.);
+            if(!(elapsed>0))throw std::runtime_error("Missing GPU timing for tick "+std::to_string(i+1));
+            gpuTimes.push_back(elapsed);
+        }
         if(!game.s.won||fractures<1)throw std::runtime_error("Replay did not breach the pillar and complete the arena");
         if(capture) {
             show(Won);
@@ -490,16 +495,18 @@ struct Client {
         }
         if(!capture) {
             std::ofstream samples("frames.csv");
-            samples<<"gpu_ms,wall_ms,visibility_ms,shading_ms,reconstruction_ms,post_ui_ms\n";
+            samples<<"tick,gpu_ms,wall_ms,visibility_ms,shading_ms,reconstruction_ms,post_ui_ms\n";
             for(size_t i=0;i<gpuTimes.size();i++) {
-                samples<<gpuTimes[i]<<','<<frameTimes[i];
+                samples<<i+1<<','<<gpuTimes[i]<<','<<frameTimes[i];
                 for(auto ms:passTimes[i])samples<<','<<ms;
                 samples<<'\n';
             }
+            if(!samples)throw std::runtime_error("Cannot write frame timings beside the executable");
         }
         auto p99=[](std::vector<double>& t) { std::sort(t.begin(),t.end());return t[size_t(.99*(t.size()-1))]; };
         double p99gpu=p99(gpuTimes),p99wall=p99(frameTimes);
         bool meets=p99gpu<=9.5&&p99wall<=9.5&&gpu.stats.peakMiB>0&&gpu.stats.peakMiB<=11200000000./1048576.
+                   &&gpu.stats.asyncDispatches>0&&gpu.stats.volumeUpdates>=game.s.tick
                    &&game.s.tick/total>=120 && bootMs<12000;
         auto& v=gpu.stats.video;
         std::vector<double> latency(v.latencyMs.begin(),v.latencyMs.begin()+std::min<size_t>(v.latencyCount,v.latencyMs.size()));
@@ -533,6 +540,7 @@ struct Client {
             <<"Frames                 "<<game.s.tick<<"\n"
             <<"Pillar fractures       "<<fractures<<"\n"
             <<"Async shard dispatches "<<gpu.stats.asyncDispatches<<"\n"
+            <<"Velocity grid updates  "<<gpu.stats.volumeUpdates<<"\n"
             <<"Shard renderer         "<<(gpu.stats.meshShaders?"Mesh shader":"Instanced")<<"\n"
             <<"Heavy site readback    "<<(gpu.stats.synced?"512 matched":"CPU fallback")<<"\n"
             <<"Time to render (s)     "<<total<<"\n"

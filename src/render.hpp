@@ -21,8 +21,9 @@ struct Stats {
     uint32_t psoHits{}, psoMisses{}, psoSaves{};
     std::string adapter;
     double gpuMs{}, peakMiB{};
-    std::array<double,4> passMs{};
+    std::vector<std::array<double,4>> timings;
     uint32_t asyncDispatches{};
+    uint32_t volumeUpdates{};
     bool synced{};
     bool meshShaders{};
 };
@@ -32,6 +33,7 @@ struct Frame {
     float time{}, kick{}, flash{};
     Vec3 point{}, radiance{};
     Rupture breaks[4]{};
+    uint32_t sample{}; // one-based benchmark frame, zero during interactive play
 };
 class Renderer {
 public:

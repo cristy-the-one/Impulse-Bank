@@ -30,6 +30,7 @@ foreach(p surfacePS skyPS filmPS hudPS dustPS)
     shader(${p} ps_6_5)
 endforeach()
 shader(fractureCS cs_6_5)
+shader(advectionCS cs_6_5)
 shader(proxiesCS cs_6_5)
 shader(debrisMS ms_6_5)
 add_custom_target(pipelines DEPENDS ${shaders})
@@ -42,9 +43,11 @@ target_link_libraries(ImpulseBank PRIVATE kinetics d3d12 dxgi dxguid windowscode
 add_dependencies(ImpulseBank pipelines)
 file(COPY impulse-bank-spec/art DESTINATION "${CMAKE_BINARY_DIR}")
 if(CMAKE_CONFIGURATION_TYPES)
-    add_custom_command(TARGET ImpulseBank POST_BUILD
+    add_custom_target(stage_game_assets
         COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/shaders" "$<TARGET_FILE_DIR:ImpulseBank>/shaders"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/art" "$<TARGET_FILE_DIR:ImpulseBank>/art")
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/art" "$<TARGET_FILE_DIR:ImpulseBank>/art"
+        DEPENDS pipelines VERBATIM)
+    add_dependencies(ImpulseBank stage_game_assets)
 endif()
 install(TARGETS ImpulseBank RUNTIME DESTINATION .)
 install(DIRECTORY "${CMAKE_BINARY_DIR}/shaders" impulse-bank-spec/art DESTINATION .)

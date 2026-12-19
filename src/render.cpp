@@ -88,14 +88,17 @@ struct Constants {
     float width,height,invW,invH;
     Rupture breaks[4];
     temporal::Constants temporal;
+    float step,slab,prevSlab,clearField;
+    Vec3 wind; float spare;
 };
-static_assert(sizeof(Constants)==336);
+static_assert(sizeof(Constants)==368);
 struct BufferedFrame {
     ComPtr<ID3D12CommandAllocator> commands;
     ComPtr<ID3D12CommandAllocator> computeCommands;
     Resource target, memory, times, debris;
     BYTE* mapped{};
     UINT64 ready{};
+    uint32_t sample{};
 };
 struct Renderer::Impl {
     Stats& stats;
@@ -126,6 +129,10 @@ struct Renderer::Impl {
     Geometry geo;
     Resource mesh, shadow, depth, hdr, atlas, art[3], tlas, scratch, blas[meshCount];
     Resource vectors, resolved, hudless, overlay;
+    Resource volume[2];
+    UINT fieldIndex{};
+    float previousTime=-1,previousSlab{};
+    PSO advection;
     bool depthReadable{},prepareSR{};
     PSO prepass, opaque, shadowPass, transparent, weapon, sky, film, hud, fracture, chips, dust;
     D3D12_VERTEX_BUFFER_VIEW vb{};
@@ -155,7 +162,7 @@ struct Renderer::Impl {
         DX(streamline.queueDevice(device.Get())->CreateCommandQueue(&q,IID_PPV_ARGS(&queue)));
         DX(queue->GetTimestampFrequency(&frequency));
         q.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
-        DX(device->CreateCommandQueue(&q,IID_PPV_ARGS(&computeQueue)));
+        DX(streamline.queueDevice(device.Get())->CreateCommandQueue(&q,IID_PPV_ARGS(&computeQueue)));
         DX(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&computeFence)));
         D3D12_QUERY_HEAP_DESC query{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,5,0};
         DX(device->CreateQueryHeap(&query,IID_PPV_ARGS(&queries)));
@@ -180,7 +187,8 @@ struct Renderer::Impl {
         DX(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,buffers[0].commands.Get(),nullptr,IID_PPV_ARGS(&cmd)));
         rtv=heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV,frames+4);
         dsv=heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV,2);
-        srv=heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,12);
+        srv=heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,16);
+        createVolume();
         shadow=makeDepth(shadowSize,shadowSize,1);
         D3D12_SHADER_RESOURCE_VIEW_DESC s{};
         s.Format=DXGI_FORMAT_R32_FLOAT; s.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -295,9 +303,21 @@ struct Renderer::Impl {
         }
         if(fence->GetCompletedValue()==UINT64_MAX) DX(device->GetDeviceRemovedReason());
     }
+    void readTimings(BufferedFrame& b) {
+        UINT64* times;
+        DX(b.times->Map(0,nullptr,(void**)&times));
+        stats.gpuMs=double(times[4]-times[0])*1000/frequency;
+        if(b.sample) {
+            auto& row=stats.timings.at(b.sample-1);
+            for(unsigned k=0;k<4;++k)row[k]=double(times[k+1]-times[k])*1000/frequency;
+            b.sample=0;
+        }
+        b.times->Unmap(0,nullptr);
+    }
     void idle() {
         DX(queue->Signal(fence.Get(),++serial));
         sync(serial);
+        for(auto& b:buffers)if(b.sample)readTimings(b);
     }
     Resource make(const D3D12_RESOURCE_DESC& d,D3D12_HEAP_TYPE type,D3D12_RESOURCE_STATES state) {
         D3D12_HEAP_PROPERTIES props{};
@@ -339,6 +359,44 @@ struct Renderer::Impl {
         auto result=heap->GetCPUDescriptorHandleForHeapStart();
         result.ptr+=device->GetDescriptorHandleIncrementSize(heap->GetDesc().Type)*offset;
         return result;
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE fieldView(UINT slot) {
+        auto h=srv->GetGPUDescriptorHandleForHeapStart();
+        h.ptr+=(12+slot)*device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        return h;
+    }
+    static constexpr auto fieldRead=D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE|
+                                                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    void createVolume() {
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        d.Width=d.DepthOrArraySize=128;d.Height=64;
+        d.Format=hdrFormat;d.MipLevels=d.SampleDesc.Count=1;
+        d.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        for(UINT i=0;i<2;++i) {
+            volume[i]=make(d,gpuHeap,fieldRead);
+            device->CreateShaderResourceView(volume[i].Get(),nullptr,handle(srv,12+i));
+            device->CreateUnorderedAccessView(volume[i].Get(),nullptr,nullptr,handle(srv,14+i));
+        }
+    }
+    void updateVolume(Address constants,const Constants& frame) {
+        if(frame.step>0||frame.clearField>0) {
+            UINT next=1-fieldIndex;
+            barrier(volume[next],fieldRead,uavState);
+            cmd->SetComputeRootSignature(root.Get());
+            cmd->SetComputeRootConstantBufferView(0,constants);
+            cmd->SetComputeRootDescriptorTable(8,fieldView(fieldIndex));
+            cmd->SetComputeRootDescriptorTable(9,fieldView(2+next));
+            cmd->SetPipelineState(advection.Get());
+            // Only dispatch the 40 m slab near the player. Inactive bricks
+            // are never sampled, including when a checkpoint rewinds time.
+            cmd->Dispatch(16,8,8);
+            barrier(volume[next],uavState,fieldRead);
+            previousSlab=frame.slab;previousTime=frame.time;
+            fieldIndex=next;
+            ++stats.volumeUpdates;
+        }
+        cmd->SetGraphicsRootDescriptorTable(8,fieldView(fieldIndex));
     }
     void barrier(Resource& r,D3D12_RESOURCE_STATES from,D3D12_RESOURCE_STATES to) {
         D3D12_RESOURCE_BARRIER b{};
@@ -434,7 +492,12 @@ struct Renderer::Impl {
         return result;
     }
     void pipelines(PipelineCache& cache) {
-        D3D12_ROOT_PARAMETER params[8]{};
+        D3D12_ROOT_PARAMETER params[10]{};
+        D3D12_DESCRIPTOR_RANGE fieldSrv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,10,0,0};
+        D3D12_DESCRIPTOR_RANGE fieldUav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,1,0,0};
+        params[8].ParameterType=params[9].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[8].DescriptorTable={1,&fieldSrv};
+        params[9].DescriptorTable={1,&fieldUav};
         params[7].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
         params[7].Descriptor.ShaderRegister=9;
         params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -452,7 +515,7 @@ struct Renderer::Impl {
         samp.AddressU=samp.AddressV=samp.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         samp.ComparisonFunc=D3D12_COMPARISON_FUNC_ALWAYS;
         samp.MaxLOD=FLT_MAX;
-        D3D12_ROOT_SIGNATURE_DESC r{8,params,1,&samp,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+        D3D12_ROOT_SIGNATURE_DESC r{10,params,1,&samp,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
         ComPtr<ID3DBlob> code,msg;
         DX(D3D12SerializeRootSignature(&r,D3D_ROOT_SIGNATURE_VERSION_1,&code,&msg));
         DX(device->CreateRootSignature(0,code->GetBufferPointer(),code->GetBufferSize(),IID_PPV_ARGS(&root)));
@@ -471,6 +534,9 @@ struct Renderer::Impl {
         auto cs=shader("fractureCS");
         d.pRootSignature=root.Get(); d.CS={cs.data(),cs.size()};
         DX(cache.compute(L"fractureCS",d,fracture));
+        cs=shader("advectionCS");
+        d.CS={cs.data(),cs.size()};
+        DX(cache.compute(L"advectionCS",d,advection));
     }
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS topInputs(UINT count) {
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS i{};
@@ -542,13 +608,7 @@ struct Renderer::Impl {
         UINT idx=swap->GetCurrentBackBufferIndex();
         BufferedFrame& b=buffers[idx];
         sync(b.ready);
-        if(b.ready) {
-            UINT64* times;
-            DX(b.times->Map(0,nullptr,(void**)&times));
-            stats.gpuMs=double(times[4]-times[0])*1000/frequency;
-            for(unsigned k=0;k<4;++k)stats.passMs[k]=double(times[k+1]-times[k])*1000/frequency;
-            b.times->Unmap(0,nullptr);
-        }
+        if(b.ready)readTimings(b);
         if(serial%30==0) {
             DXGI_QUERY_VIDEO_MEMORY_INFO mem{};
             adapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&mem);
@@ -581,6 +641,11 @@ struct Renderer::Impl {
                 f.point,f.flash,f.radiance,0.f,float(w),float(h),1.f/w,1.f/h};
             memcpy(c.breaks,f.breaks,sizeof(c.breaks));
             c.temporal=motion.gpu;
+            c.clearField=motion.reset||previousTime<0||f.time<previousTime;
+            c.step=std::clamp(f.time-previousTime,0.f,.05f);
+            c.prevSlab=previousSlab;
+            c.slab=std::clamp(std::floor((v.eye.z+8)*.8f)-16.f,0.f,96.f);
+            if(!c.clearField&&c.step>0)c.wind=(v.eye-motion.previous.eye)/c.step;
             memcpy(b.mapped,&c,sizeof(c));
             cmd->SetGraphicsRootConstantBufferView(0,base);
             cmd->IASetVertexBuffers(0,1,&vb);
@@ -672,6 +737,7 @@ struct Renderer::Impl {
                 cmd->IASetVertexBuffers(0,1,&vb);
                 viewport(rw,rh);
             }
+            updateVolume(base,c);
             cmd->OMSetRenderTargets(2,&scene,TRUE,&mainZ);
             cmd->SetPipelineState(sky.Get());cmd->DrawInstanced(3,1,0,0);
             cmd->SetPipelineState(opaque.Get());first=0;
@@ -770,6 +836,7 @@ struct Renderer::Impl {
         DX(swap->Present(0,flags));
         streamline.presentEnd();
         b.ready=++serial;
+        b.sample=f.sample;
         DX(queue->Signal(fence.Get(),serial));
         if(back) { sync(serial);saveImage(capture,back,w,h,pitch); }
         const bool failedSR=(!ui.cover||warmup)&&resolved&&!reconstructed;
