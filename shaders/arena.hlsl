@@ -209,10 +209,13 @@ Surface surfacePS(VOut f) {
             float3 sampleDir=normalize(flat+tangent*.42+cross(n,tangent)*.24);
             indirect=bounce(p+flat*.016,sampleDir,13,dist);
             sky*=lerp(.38,1,saturate(dist*.59));
-            if(floorMat||glass||metal) {
-                glossy=bounce(p+flat*.014,reflection,42,dist);
-            }
-        } else glossy=skylight(reflection)*.32;
+        }
+        // The gauntlet is absent from the TLAS, so rays from its copper
+        // windings can sample the surrounding hall without self-intersection.
+        if((floorMat||glass||metal)&&rough<.45&&(weapon||(mode==0&&d<57))) {
+            float dist;
+            glossy=bounce(p+flat*.014,reflection,42,dist)*(1-smoothstep(.41,.45,rough));
+        } else if(weapon||mode!=0||d>=57)glossy=skylight(reflection)*.32;
         float fresnel=pow(1-ndv,4);
         float reflectance=floorMat?(.13+.48*fresnel)*(1.21-moisture*.65):
             (glass?.6:metal?.26+.48*fresnel:0);
@@ -378,8 +381,7 @@ float3 rotate(float3 p,float4 axis) {
     float s=sin(axis.w),c=cos(axis.w);
     return p*c+cross(axis.xyz,p)*s+axis.xyz*dot(axis.xyz,p)*(1-c);
 }
-VOut debrisVS(uint vid:SV_VertexID,uint id:SV_InstanceID) {
-    Piece piece=pieces[id];
+VOut debrisVertex(Piece piece,uint vid) {
     VOut f=(VOut)0;
     if(piece.hue==0){f.clip=float4(2,2,2,1);return f;}
     uint face=vid/3;
@@ -395,6 +397,43 @@ VOut debrisVS(uint vid:SV_VertexID,uint id:SV_InstanceID) {
     f.clip=project(f.pos);
     f.albedo=float4(piece.hue*float3(1,.95,.9),1);
     return f;
+}
+VOut debrisVS(uint vid:SV_VertexID,uint id:SV_InstanceID) {
+    return debrisVertex(pieces[id],vid);
+}
+
+bool shardVisible(Piece piece) {
+    // Rotation preserves a sphere through the longest of the six support rays.
+    // Enlarge each clip plane by its normal length, including camera jitter.
+    float3 extent=max(piece.extent0.xyz,piece.extent1.xyz);
+    float radius=max(extent.x,max(extent.y,extent.z));
+    float4 clip=project(piece.pos);
+    float2 scale=1/float2(tanX,tanY), slope=1+abs(jitterNdc);
+    float2 margin=radius*sqrt(scale*scale+slope*slope);
+    return piece.hue>0 && clip.z>=-radius && all(abs(clip.xy)<=clip.w+margin);
+}
+// One meshlet holds four octahedra. Compact in shard order so coplanar
+// triangles retire in the same order as the instanced path on all wave sizes.
+groupshared uint visibleShard[4];
+[outputtopology("triangle")]
+[numthreads(32,1,1)]
+void debrisMS(uint group:SV_GroupID,uint lane:SV_GroupIndex,
+              out vertices VOut verts[96],out indices uint3 tris[32]) {
+    uint base=group*4;
+    if(lane<4)
+        visibleShard[lane]=ruptures[base/2560].seed>0 && shardVisible(pieces[base+lane]);
+    GroupMemoryBarrierWithGroupSync();
+    uint count=visibleShard[0]+visibleShard[1]+visibleShard[2]+visibleShard[3];
+    SetMeshOutputCounts(count*24,count*8);
+    uint shard=lane/8,face=lane%8;
+    if(!visibleShard[shard])return;
+    uint slot=0;
+    [unroll]for(uint i=0;i<3;i++)if(i<shard)slot+=visibleShard[i];
+    uint tri=slot*8+face,firstVertex=tri*3;
+    Piece piece=pieces[base+shard];
+    tris[tri]=firstVertex+uint3(0,1,2);
+    [unroll]for(uint j=0;j<3;j++)
+        verts[firstVertex+j]=debrisVertex(piece,face*3+j);
 }
 Quad dustVS(uint vid:SV_VertexID,uint id:SV_InstanceID) {
     float3 r=random3(id+1);

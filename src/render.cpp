@@ -68,9 +68,10 @@ static void saveImage(const std::string& path, Resource src,int w,int h,int pitc
     src->Unmap(0,nullptr);
     if(!out) throw std::runtime_error("Could not save frame capture");
 }
-static std::vector<char> shader(const char* name) {
+static std::vector<char> shader(const char* name,bool optional=false) {
     std::string path=std::string("shaders/")+name+".cso";
     std::ifstream in(path,std::ios::binary|std::ios::ate);
+    if(!in && optional) return {};
     if(!in) throw std::runtime_error("Missing "+path);
     std::vector<char> data(size_t(in.tellg()));
     in.seekg(0); in.read(data.data(),data.size());
@@ -91,7 +92,8 @@ struct Constants {
 static_assert(sizeof(Constants)==336);
 struct BufferedFrame {
     ComPtr<ID3D12CommandAllocator> commands;
-    Resource target, memory, times;
+    ComPtr<ID3D12CommandAllocator> computeCommands;
+    Resource target, memory, times, debris;
     BYTE* mapped{};
     UINT64 ready{};
 };
@@ -106,7 +108,12 @@ struct Renderer::Impl {
     HWND window{};
     bool generationLoaded{};
     ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandQueue> computeQueue;
+    ComPtr<ID3D12GraphicsCommandList> computeList;
+    ComPtr<ID3D12Fence> computeFence;
+    UINT64 computeSerial{};
     ComPtr<ID3D12GraphicsCommandList4> cmd;
+    ComPtr<ID3D12GraphicsCommandList6> meshCmd;
     ComPtr<IDXGISwapChain3> swap;
     ComPtr<ID3D12Fence> fence;
     ComPtr<ID3D12RootSignature> root;
@@ -117,7 +124,7 @@ struct Renderer::Impl {
     Heap rtv,dsv,srv;
     BufferedFrame buffers[frames];
     Geometry geo;
-    Resource mesh, shadow, depth, hdr, atlas, art[3], debris, tlas, scratch, blas[meshCount];
+    Resource mesh, shadow, depth, hdr, atlas, art[3], tlas, scratch, blas[meshCount];
     Resource vectors, resolved, hudless, overlay;
     bool depthReadable{},prepareSR{};
     PSO prepass, opaque, shadowPass, transparent, weapon, sky, film, hud, fracture, chips, dust;
@@ -147,7 +154,10 @@ struct Renderer::Impl {
         streamline.attach(device.Get(),factory.Get(),device->GetAdapterLuid());
         DX(streamline.queueDevice(device.Get())->CreateCommandQueue(&q,IID_PPV_ARGS(&queue)));
         DX(queue->GetTimestampFrequency(&frequency));
-        D3D12_QUERY_HEAP_DESC query{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,2,0};
+        q.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        DX(device->CreateCommandQueue(&q,IID_PPV_ARGS(&computeQueue)));
+        DX(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&computeFence)));
+        D3D12_QUERY_HEAP_DESC query{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,5,0};
         DX(device->CreateQueryHeap(&query,IID_PPV_ARGS(&queries)));
         BOOL tearing=FALSE;
         factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,&tearing,sizeof(tearing));
@@ -158,10 +168,15 @@ struct Renderer::Impl {
         for(int i=0;i<frames;i++) {
             auto& b=buffers[i];
             DX(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&b.commands)));
+            DX(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE,IID_PPV_ARGS(&b.computeCommands)));
+            b.debris=buffer(10240*128,gpuHeap,uavState);
             b.memory=buffer(8*1024*1024,uploadHeap);
             DX(b.memory->Map(0,nullptr,(void**)&b.mapped));
-            b.times=buffer(16,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+            b.times=buffer(5*sizeof(UINT64),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
         }
+        DX(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_COMPUTE,buffers[0].computeCommands.Get(),
+                                     nullptr,IID_PPV_ARGS(&computeList)));
+        DX(computeList->Close());
         DX(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,buffers[0].commands.Get(),nullptr,IID_PPV_ARGS(&cmd)));
         rtv=heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV,frames+4);
         dsv=heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV,2);
@@ -403,6 +418,18 @@ struct Renderer::Impl {
             d.DepthStencilState.DepthWriteMask=(visible||b.BlendEnable)?D3D12_DEPTH_WRITE_MASK_ZERO:D3D12_DEPTH_WRITE_MASK_ALL;
         }
         PSO result;
+        if(type==Debris) {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS7 opts{};
+            if(SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7,&opts,sizeof(opts))) &&
+               opts.MeshShaderTier>=D3D12_MESH_SHADER_TIER_1 && SUCCEEDED(cmd.As(&meshCmd))) {
+                auto code=shader("debrisMS",true);
+                if(!code.empty() && SUCCEEDED(cache.mesh(L"debrisMS",d,{code.data(),code.size()},result))) {
+                    stats.meshShaders=true;
+                    return result;
+                }
+                meshCmd.Reset();
+            }
+        }
         check(cache.graphics(type,d,result),vs);
         return result;
     }
@@ -483,7 +510,22 @@ struct Renderer::Impl {
             cmd->BuildRaytracingAccelerationStructure(&build,0,nullptr);
             uavBarrier();
         }
-        debris=buffer(10240*128,gpuHeap,uavState);
+    }
+    // Each back buffer owns a separate shard pool and allocator. The direct
+    // queue waits on this dispatch before reading it, so b.ready also guards
+    // reuse on the compute queue. No CPU readback or per-frame CPU wait.
+    void simulateDebris(BufferedFrame& b,Address constants) {
+        DX(b.computeCommands->Reset());
+        DX(computeList->Reset(b.computeCommands.Get(),fracture.Get()));
+        computeList->SetComputeRootSignature(root.Get());
+        computeList->SetComputeRootConstantBufferView(0,constants);
+        computeList->SetComputeRootUnorderedAccessView(6,b.debris->GetGPUVirtualAddress());
+        computeList->Dispatch(160,1,1);
+        DX(computeList->Close());
+        ID3D12CommandList* lists[]={computeList.Get()};
+        computeQueue->ExecuteCommandLists(1,lists);
+        DX(computeQueue->Signal(computeFence.Get(),++computeSerial));
+        ++stats.asyncDispatches;
     }
     void viewport(int x,int y) {
         D3D12_VIEWPORT v{0,0,float(x),float(y),0,1};
@@ -503,7 +545,8 @@ struct Renderer::Impl {
         if(b.ready) {
             UINT64* times;
             DX(b.times->Map(0,nullptr,(void**)&times));
-            stats.gpuMs=double(times[1]-times[0])*1000/frequency;
+            stats.gpuMs=double(times[4]-times[0])*1000/frequency;
+            for(unsigned k=0;k<4;++k)stats.passMs[k]=double(times[k+1]-times[k])*1000/frequency;
             b.times->Unmap(0,nullptr);
         }
         if(serial%30==0) {
@@ -578,15 +621,7 @@ struct Renderer::Impl {
             uavBarrier(); cmd->BuildRaytracingAccelerationStructure(&build,0,nullptr); uavBarrier();
             cmd->SetGraphicsRootShaderResourceView(2,tlas->GetGPUVirtualAddress());
             bool shattered=f.breaks[0].seed>0;
-            if(shattered) {
-                cmd->SetComputeRootSignature(root.Get());
-                cmd->SetComputeRootConstantBufferView(0,base);
-                cmd->SetComputeRootUnorderedAccessView(6,debris->GetGPUVirtualAddress());
-                cmd->SetPipelineState(fracture.Get());
-                cmd->Dispatch(160,1,1);
-                barrier(debris,uavState,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                cmd->SetGraphicsRootShaderResourceView(5,debris->GetGPUVirtualAddress());
-            }
+            if(shattered)simulateDebris(b,base);
             UINT first=0;
             auto drawGroup=[&](const Batch& group,UINT mode) {
                 for(int m=0;m<meshCount;m++) {
@@ -617,13 +652,34 @@ struct Renderer::Impl {
             cmd->SetPipelineState(prepass.Get());
             first=armFirst;drawGroup(arm,2);
             first=0;drawGroup(world,0);drawGroup(dynamic,0);
+            cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
+            if(shattered) {
+                // Submit visibility before joining the compute queue. Buffers
+                // decay to COMMON between ExecuteCommandLists calls, and
+                // promote on first read after the cross-queue fence.
+                submit();
+                DX(queue->Wait(computeFence.Get(),computeSerial));
+                DX(cmd->Reset(b.commands.Get(),nullptr));
+                cmd->SetGraphicsRootSignature(root.Get());
+                cmd->SetDescriptorHeaps(1,hps);
+                cmd->SetGraphicsRootDescriptorTable(3,srv->GetGPUDescriptorHandleForHeapStart());
+                cmd->SetGraphicsRootConstantBufferView(0,base);
+                cmd->SetGraphicsRootShaderResourceView(1,base+instancesOffset);
+                cmd->SetGraphicsRootShaderResourceView(2,tlas->GetGPUVirtualAddress());
+                cmd->SetGraphicsRootShaderResourceView(5,b.debris->GetGPUVirtualAddress());
+                cmd->SetGraphicsRootShaderResourceView(7,base+previousOffset);
+                cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                cmd->IASetVertexBuffers(0,1,&vb);
+                viewport(rw,rh);
+            }
             cmd->OMSetRenderTargets(2,&scene,TRUE,&mainZ);
             cmd->SetPipelineState(sky.Get());cmd->DrawInstanced(3,1,0,0);
             cmd->SetPipelineState(opaque.Get());first=0;
             drawGroup(world,0);drawGroup(dynamic,0);
             if(shattered) {
-                cmd->SetPipelineState(chips.Get());cmd->DrawInstanced(24,10240,0,0);
-                barrier(debris,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,uavState);
+                cmd->SetPipelineState(chips.Get());
+                if(meshCmd)meshCmd->DispatchMesh(10240/4,1,1);
+                else cmd->DrawInstanced(24,10240,0,0);
             }
             cmd->SetPipelineState(transparent.Get());drawGroup(alpha,1);
             cmd->SetPipelineState(dust.Get());cmd->DrawInstanced(6,4096,0,0);
@@ -634,6 +690,7 @@ struct Renderer::Impl {
             depthReadable=true;
             barrier(hdr,targetState,computeRead);
             if(resolved)barrier(resolved,readState,uavState);
+            cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2);
             reconstructed=streamline.scene(cmd.Get(),v,motion,hdr.Get(),depth.Get(),vectors.Get(),resolved.Get());
             prepareSR=false;
             if(warmup) {
@@ -651,7 +708,11 @@ struct Renderer::Impl {
             if(reconstructed)table.ptr+=6*device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             cmd->SetGraphicsRootDescriptorTable(3,table);
             cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        } else {
+            cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
+            cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2);
         }
+        cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,3);
         viewport(w,h);
         if(fg)barrier(hudless,computeRead,targetState);
         else barrier(b.target,D3D12_RESOURCE_STATE_PRESENT,targetState);
@@ -702,8 +763,8 @@ struct Renderer::Impl {
             cmd->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
             barrier(b.target,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_PRESENT);
         } else barrier(b.target,targetState,D3D12_RESOURCE_STATE_PRESENT);
-        cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
-        cmd->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,2,b.times.Get(),0);
+        cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,4);
+        cmd->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,5,b.times.Get(),0);
         submit();
         streamline.presentStart();
         DX(swap->Present(0,flags));

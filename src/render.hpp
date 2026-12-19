@@ -21,7 +21,10 @@ struct Stats {
     uint32_t psoHits{}, psoMisses{}, psoSaves{};
     std::string adapter;
     double gpuMs{}, peakMiB{};
+    std::array<double,4> passMs{};
+    uint32_t asyncDispatches{};
     bool synced{};
+    bool meshShaders{};
 };
 struct Rupture { Vec3 pos; float age; Vec3 dir; float seed; };
 struct Frame {

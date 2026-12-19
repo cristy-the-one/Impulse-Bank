@@ -456,6 +456,7 @@ struct Client {
         }
         start(Demo);
         std::vector<double> gpuTimes,frameTimes;
+        std::vector<std::array<double,4>> passTimes;
         int fractures=0;
         auto start=Clock::now(),last=start;
         for(int tick=1;tick<=4800&&!game.s.won;tick++) {
@@ -475,6 +476,7 @@ struct Client {
             auto now=Clock::now();
             if(tick>2) {
                 gpuTimes.push_back(gpu.stats.gpuMs);
+                passTimes.push_back(gpu.stats.passMs);
                 frameTimes.push_back(std::chrono::duration<double,std::milli>(now-last).count());
             }
             last=now;fractures=stage.count;
@@ -488,8 +490,12 @@ struct Client {
         }
         if(!capture) {
             std::ofstream samples("frames.csv");
-            samples<<"gpu_ms,wall_ms\n";
-            for(size_t i=0;i<gpuTimes.size();i++)samples<<gpuTimes[i]<<','<<frameTimes[i]<<'\n';
+            samples<<"gpu_ms,wall_ms,visibility_ms,shading_ms,reconstruction_ms,post_ui_ms\n";
+            for(size_t i=0;i<gpuTimes.size();i++) {
+                samples<<gpuTimes[i]<<','<<frameTimes[i];
+                for(auto ms:passTimes[i])samples<<','<<ms;
+                samples<<'\n';
+            }
         }
         auto p99=[](std::vector<double>& t) { std::sort(t.begin(),t.end());return t[size_t(.99*(t.size()-1))]; };
         double p99gpu=p99(gpuTimes),p99wall=p99(frameTimes);
@@ -526,6 +532,8 @@ struct Client {
             <<"PSO hits/misses/saved  "<<gpu.stats.psoHits<<" / "<<gpu.stats.psoMisses<<" / "<<gpu.stats.psoSaves<<"\n"
             <<"Frames                 "<<game.s.tick<<"\n"
             <<"Pillar fractures       "<<fractures<<"\n"
+            <<"Async shard dispatches "<<gpu.stats.asyncDispatches<<"\n"
+            <<"Shard renderer         "<<(gpu.stats.meshShaders?"Mesh shader":"Instanced")<<"\n"
             <<"Heavy site readback    "<<(gpu.stats.synced?"512 matched":"CPU fallback")<<"\n"
             <<"Time to render (s)     "<<total<<"\n"
             <<"Throughput (frames/s)  "<<game.s.tick/total<<"\n"

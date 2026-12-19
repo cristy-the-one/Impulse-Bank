@@ -50,13 +50,18 @@ class PipelineCache {
     using Library=Microsoft::WRL::ComPtr<ID3D12PipelineLibrary>;
     using State=Microsoft::WRL::ComPtr<ID3D12PipelineState>;
     struct Entry { std::wstring name; State state; };
-    ID3D12Device1* device;
+    ID3D12Device2* device;
     std::vector<BYTE> blob; // CreatePipelineLibrary borrows this until release.
     Library library;
     std::vector<Entry> ready;
+    // D3D12 pipeline streams align the entire type/payload pair to a pointer.
+    template<class T> struct alignas(void*) Part {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+        T value;
+    };
 public:
     uint32_t hits{},misses{};
-    explicit PipelineCache(ID3D12Device1* dev):device(dev),blob(pipeline_file::read()) {
+    explicit PipelineCache(ID3D12Device2* dev):device(dev),blob(pipeline_file::read()) {
         if(!blob.empty()) device->CreatePipelineLibrary(blob.data(),blob.size(),IID_PPV_ARGS(&library));
     }
 
@@ -68,6 +73,47 @@ public:
             ++misses;
             HRESULT hr=device->CreateGraphicsPipelineState(&desc,IID_PPV_ARGS(&state));
             if(FAILED(hr)) return hr;
+        }
+        ready.push_back({name,state});
+        return S_OK;
+    }
+    HRESULT mesh(const wchar_t* name,const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d,
+                 D3D12_SHADER_BYTECODE code,State& state) {
+        // Match the instanced path's color, motion and depth state exactly.
+        D3D12_RT_FORMAT_ARRAY targets{};
+        targets.NumRenderTargets=d.NumRenderTargets;
+        for(UINT i=0;i<d.NumRenderTargets;++i)targets.RTFormats[i]=d.RTVFormats[i];
+        struct {
+            Part<ID3D12RootSignature*> root;
+            Part<D3D12_SHADER_BYTECODE> ms,ps;
+            Part<D3D12_BLEND_DESC> blend;
+            Part<D3D12_RASTERIZER_DESC> raster;
+            Part<D3D12_DEPTH_STENCIL_DESC> depth;
+            Part<D3D12_RT_FORMAT_ARRAY> colors;
+            Part<DXGI_FORMAT> depthFormat;
+            Part<DXGI_SAMPLE_DESC> samples;
+            Part<UINT> mask;
+        } stream{
+            {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,d.pRootSignature},
+            {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,code},
+            {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,d.PS},
+            {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,d.BlendState},
+            {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,d.RasterizerState},
+            {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,d.DepthStencilState},
+            {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,targets},
+            {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,d.DSVFormat},
+            {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,d.SampleDesc},
+            {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,d.SampleMask}
+        };
+        D3D12_PIPELINE_STATE_STREAM_DESC desc{sizeof(stream),&stream};
+        Microsoft::WRL::ComPtr<ID3D12PipelineLibrary1> reader;
+        if(library && SUCCEEDED(library.As(&reader)) &&
+           SUCCEEDED(reader->LoadPipeline(name,&desc,IID_PPV_ARGS(&state)))) {
+            ++hits;
+        } else {
+            HRESULT hr=device->CreatePipelineState(&desc,IID_PPV_ARGS(&state));
+            if(FAILED(hr)) return hr;
+            ++misses;
         }
         ready.push_back({name,state});
         return S_OK;
