@@ -1,4 +1,5 @@
 #include "demo.hpp"
+#include "bvh.hpp"
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -140,6 +141,114 @@ void collisions() {
     assert(!target.active && event(g,Cue::Kill));
 }
 
+void hierarchy() {
+    State s;
+    for (size_t i=0;i<s.bodies.size();++i) {
+        Body& b=s.bodies[i];
+        b.kind=i<primaryCount ? Kind::Block : Kind::Shard;
+        b.active=i>=primaryCount || i%3!=0;
+        b.pos={float(i%17)-8,float(i%11),float(i)*.2f};
+        b.vel={i%2 ? 420.f : -420.f,float(i%7)*7,-120};
+        b.half={.01f,.25f,.2f};
+    }
+    // Compare the filtered candidates to a direct scan of all 640 slots.
+    // A broad-phase leaf can contain additional bodies but must never omit
+    // an overlap, duplicate a slot, or change the order of the matches.
+    for (float horizon:{0.f,dt}) {
+        BodyIndex index(s,horizon);
+        for (const Body& target:s.bodies) {
+            Vec3 center=target.pos+target.vel*horizon;
+            Bounds box{center-Vec3{.1f,1,2},center+Vec3{.1f,1,2}};
+            auto overlaps=[&](const Body& b) {
+                Vec3 end=b.pos+b.vel*horizon;
+                auto axis=[](float a,float b,float r,float lo,float hi) {
+                    return !(a+r<lo && b+r<lo) && !(a-r>hi && b-r>hi);
+                };
+                return b.active && axis(b.pos.x,end.x,b.half.x,box.lo.x,box.hi.x)
+                       && axis(b.pos.y,end.y,b.half.y,box.lo.y,box.hi.y)
+                       && axis(b.pos.z,end.z,b.half.z,box.lo.z,box.hi.z);
+            };
+            std::vector<size_t> expected,actual;
+            for (size_t i=0;i<s.bodies.size();++i)
+                if (overlaps(s.bodies[i])) expected.push_back(i);
+            size_t candidates=0;
+            index.query(box,[&](size_t i) {
+                ++candidates;
+                assert(s.bodies[i].active);
+                if (overlaps(s.bodies[i])) actual.push_back(i);
+            });
+            assert(actual==expected && candidates<primaryCount);
+        }
+    }
+}
+
+void proxyQueries() {
+    Game g;
+    g.s.bodies={};
+    g.s.player.pos={0,0,35};
+    Body& first=g.s.bodies[primaryCount];
+    Body& last=g.s.bodies.back();
+    first={.kind=Kind::Shard,.pos={0,eyeHeight,36},.vel={0,0,-3},
+           .half={.1f,.1f,.1f},.mass=10,.id=901,.active=true};
+    last=first;
+    last.id=800; // same position, lower ID, later slot
+    assert(g.catchTarget()==&first);
+    first.pos.z=90;
+    assert(g.catchTarget()==&last);
+    first.pos=last.pos;
+    g.step({});
+    assert(g.s.checkpoint==1 && g.catchTarget()==&first);
+    g.s.bank.impulse={0,0,100};
+    g.step({.fire=true,.inject=true});
+    const Event* fired=event(g,Cue::Fire);
+    assert(first.friendly && !last.friendly && fired && fired->id==first.id);
+    last.active=false;
+    assert(!g.catchTarget());
+    g.retry();
+    assert(last.active && !first.friendly && g.catchTarget()==&first);
+    first.stasis=last.stasis=1;
+    last.pos=g.s.player.eye()+Vec3{0,0,6};
+    g.s.bank.impulse={0,0,35000};
+    g.s.bank.heat=.9999f;
+    g.step({});
+    assert(event(g,Cue::Overheat) && first.stasis==0 && first.vel.z>0 && last.stasis>0);
+    g.restart();
+    assert(!g.catchTarget() && !first.active && !last.active);
+}
+
+void movingContacts() {
+    Game g;
+    auto& bodies=g.s.bodies;
+    bodies={};
+    Body shot{.kind=Kind::Slug,.pos={0,2,0},.vel={0,0,420},.half={.005f,.005f,.005f},
+              .mass=.15f,.id=900,.active=true,.friendly=true};
+    // A target crosses the slug path within one tick, with neither endpoint
+    // inside the shot's swept box. Equal-time plates break in slot order.
+    bodies[0]=shot;
+    bodies[32]={.kind=Kind::Pillar,.pos={0,2,1},.half={.1f,.1f,.005f},.id=800,.active=true};
+    bodies[48]=bodies[32];
+    bodies[48].id=700;
+    bodies[96]={.kind=Kind::Gyro,.pos={-1.75f,2,1.75f},.vel={420,0,0},
+                .half={.01f,.01f,.01f},.id=500,.active=true};
+    g.step({});
+    assert(g.s.breaches==2 && !bodies[96].active && g.s.kills==1);
+    assert(g.events.size()>=3 && g.events[0].id==800 && g.events[1].id==700 && g.events[2].id==500);
+
+    // The first shot fits the tree. A charge starts before the second shot,
+    // so the Ram's new motion must be included in that shot's query.
+    g.restart();
+    bodies={};
+    bodies[0]=shot;
+    bodies[32]={.kind=Kind::Ram,.pos={-.075f,5,70},.half={.005f,.005f,.005f},
+                .yaw=pi/2,.state=1,.id=600,.active=true};
+    bodies[64]=shot;
+    bodies[64].id=901;
+    bodies[64].pos={0,5,68.25f};
+    g.step({});
+    assert(bodies[0].active && !bodies[64].active && event(g,Cue::Hit));
+    assert(event(g,Cue::Hit)->id==600);
+}
+
 void shardCounterattack() {
     // Branch off the normal route after catching the charging Ram. Only
     // player inputs are used. Strafe to shoot past the Ram, fracture the
@@ -269,6 +378,9 @@ int main() {
     captureTiming();
     movement();
     collisions();
+    hierarchy();
+    proxyQueries();
+    movingContacts();
     surfTolerance();
     shardCounterattack();
     playthrough();

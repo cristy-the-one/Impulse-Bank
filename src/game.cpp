@@ -1,5 +1,7 @@
 #include "game.hpp"
+#include "bvh.hpp"
 #include <limits>
+#include <optional>
 
 namespace ib {
 namespace {
@@ -7,7 +9,6 @@ using enum Kind;
 constexpr float gravity = 21.f;
 constexpr float radius = .36f, height = 1.8f;
 constexpr Vec3 up{0,1,0};
-constexpr size_t primaryCount = 128; // reserved separately from the 512 fragment proxies
 constexpr float inf = std::numeric_limits<float>::infinity();
 
 float floorAt(float z) {
@@ -85,6 +86,14 @@ struct Tick {
     Player& p;
     Bank& bank;
     Input in;
+    std::optional<BodyBvh<primaryCount>> solids{};
+
+    // Fit only if a projectile is live. A piercing slug and subsequent shots
+    // can share the fit since deactivated targets are skipped at the leaves.
+    const BodyBvh<primaryCount>& collisionIndex() {
+        if (!solids) solids.emplace(s,dt);
+        return *solids;
+    }
 
     void emit(Cue cue, const Body& b, float value, Vec3 dir={}) {
         game.events.push_back({cue,b.pos,dir,value,b.kind,b.id});
@@ -156,13 +165,16 @@ struct Tick {
     Body* recipient() {
         Body* best=nullptr;
         float nearest=16;
-        for (Body& b:s.bodies) {
-            if (!b.active || b.friendly || (b.kind!=Ram && b.kind!=Block &&
-                b.kind!=Shard && b.kind!=Shell)) continue;
-            Vec3 pad=b.kind==Shard ? Vec3{.25f,.25f,.25f} : Vec3{};
-            float t=sweep(p.eye(),p.aim()*16,b.pos,b.half+pad)*16;
+        constexpr Vec3 shardPad{.25f,.25f,.25f};
+        Vec3 ray=p.aim()*16;
+        BodyIndex(s).query(Bounds::swept(p.eye(),shardPad,ray),[&](size_t i) {
+            Body& b=s.bodies[i];
+            if (b.friendly || (b.kind!=Ram && b.kind!=Block &&
+                b.kind!=Shard && b.kind!=Shell)) return;
+            Vec3 pad=b.kind==Shard ? shardPad : Vec3{};
+            float t=sweep(p.eye(),ray,b.pos,b.half+pad)*16;
             if (t<nearest) { best=&b; nearest=t; }
-        }
+        });
         return best;
     }
 
@@ -203,11 +215,12 @@ struct Tick {
             Vec3 recoil=-norm(bank.impulse);
             p.vel=recoil*26;
             p.grounded=false;
-            for (Body& b:s.bodies) {
-                if (!b.active || (b.kind!=Shard && b.kind!=Shell)) continue;
+            BodyIndex(s).query(Bounds::swept(p.eye(),{6,6,6}),[&](size_t i) {
+                Body& b=s.bodies[i];
+                if (b.kind!=Shard && b.kind!=Shell) return;
                 Vec3 d=b.pos-p.eye();
                 if (length(d)<6) { b.vel+=norm(d)*(6-length(d))*5; b.stasis=0; }
-            }
+            });
             game.events.push_back({Cue::Overheat,p.eye(),recoil,26});
             bank={};
             stop(.065f);
@@ -296,6 +309,8 @@ struct Tick {
             p.vel.z=0;
             floor=floorAt(p.pos.z);
         }
+        // Resolve in order. Each contact can push the player into a solid
+        // outside the initial query box, and only the primary pool applies.
         for (size_t i=0;i<primaryCount;++i) {
             Body& b=s.bodies[i];
             if (!b.active || b.friendly || (!solid(b.kind) && b.kind!=Block && b.kind!=Pendulum)) continue;
@@ -408,12 +423,12 @@ struct Tick {
         for (;;) {
             Body* target=nullptr;
             float best=inf;
-            for (size_t i=0;i<primaryCount;++i) {
+            collisionIndex().query(Bounds::swept(shot.pos,shot.half,delta),[&](size_t i) {
                 Body& b=s.bodies[i];
-                if (!b.active || b.friendly || !solid(b.kind)) continue;
+                if (b.friendly || !solid(b.kind)) return;
                 float t=sweep(shot.pos,delta-b.vel*dt,b.pos,b.half+shot.half);
                 if (t<best) { target=&b; best=t; }
-            }
+            });
             if (!target) break;
             if (!impact(*target,shot,speed)) { spent(shot); return; }
         }
@@ -472,20 +487,20 @@ struct Tick {
             die(Shell);
             return;
         }
-        for (size_t i=0;i<primaryCount;++i) {
+        collisionIndex().query(Bounds::swept(b.pos,b.half,d),[&](size_t i) {
             const Body& other=s.bodies[i];
-            if (other.active && (other.kind==Pillar || other.kind==Gate) &&
-                sweep(b.pos,d,other.pos,other.half+b.half)!=inf) {
-                b.active=false;
-                return;
-            }
-        }
+            if ((other.kind==Pillar || other.kind==Gate) &&
+                sweep(b.pos,d,other.pos,other.half+b.half)!=inf) b.active=false;
+        });
+        if (!b.active) return;
         b.pos+=d;
         if (b.pos.y<=floorAt(b.pos.z)+.18f || std::abs(b.pos.x)>10 ||
             b.pos.z < -5 || b.pos.z>142 || b.pos.y>25) b.active=false;
     }
 
     void machine(Body& b) {
+        // A Ram can start or finish a charge between two projectile slots.
+        if (b.kind==Ram) solids.reset();
         Vec3 d=p.eye()-b.pos;
         if (b.state==2 && b.kind==Ram) {
             b.pos+=b.vel*dt;
@@ -636,19 +651,21 @@ const Body* Game::catchTarget() const {
     const Body* best=nullptr;
     float score=inf;
     const Player& p=s.player;
-    for (const Body& b:s.bodies) {
-        if (!catchable(b)) continue;
+    float reach=std::max(catchRadius(s,Shell),catchRadius(s,Shard));
+    BodyIndex(s).query(Bounds::swept(p.eye(),{reach,reach,reach}),[&](size_t i) {
+        const Body& b=s.bodies[i];
+        if (!catchable(b)) return;
         Vec3 d=b.pos-p.eye();
         float range=length(d);
-        if (range>catchRadius(s,b.kind)) continue;
+        if (range>catchRadius(s,b.kind)) return;
         // A nearby stone can be harvested without pixel hunting. A threat
         // approaching head-on gets priority over incidental falling debris.
         float facing=dot(norm(d),p.aim());
-        if (range>2.4f && facing<-.2f) continue;
+        if (range>2.4f && facing<-.2f) return;
         float rank=range-facing*2;
         if (b.kind==Shell || b.kind==Ram) rank-=6;
         if (rank<score) { score=rank; best=&b; }
-    }
+    });
     return best;
 }
 

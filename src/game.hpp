@@ -1,11 +1,13 @@
 #pragma once
 #include "math.hpp"
 #include <array>
+#include <cstddef>
 #include <vector>
 
 namespace ib {
 constexpr float dt = 1.f / 120.f;
 constexpr float eyeHeight = 1.65f;
+constexpr std::size_t primaryCount = 128, fragmentCount = 512;
 enum class Kind { Block, Pendulum, Pillar, Ram, Gyro, Boss, Shell, Shard, Slug, Wave, Gate };
 enum class Cue { Catch, Perfect, Fire, Vent, Overheat, Break, Hit, Kill, Jump, Land,
                  Charge, Shoot, Death, Checkpoint, Win, Whiff, Clatter };
@@ -50,7 +52,7 @@ struct Bank {
 struct State {
     Player player;
     Bank bank;
-    std::array<Body, 640> bodies{};
+    std::array<Body, primaryCount + fragmentCount> bodies{};
     uint32_t seed{42}, tick{}, nextId{1};
     float time{}, hitstop{}, flowTime{}, deathTime{};
     int flow{}, checkpoint{}, kills{}, breaches{};
@@ -63,7 +65,7 @@ struct Fragment {
     float mass, speed, lift, angle;
     uint32_t seed;
 };
-using FragmentPool=std::array<Fragment,512>;
+using FragmentPool=std::array<Fragment,fragmentCount>;
 static_assert(sizeof(Fragment)==32);
 FragmentPool fractureSites();
 class Game {
