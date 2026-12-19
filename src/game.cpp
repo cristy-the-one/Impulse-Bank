@@ -325,6 +325,14 @@ struct Tick {
                 launch=forward(p.yaw,std::clamp(.46f+p.pitch*.25f,.44f,.49f));
             }
             p.vel=launch*speed;
+            if(s.level==2&&power>70000&&launch.z>.79f) {
+                // Compensate for boarding height. A launch from the top of
+                // the bob would otherwise sail past the receiving pier.
+                float landing=(s.checkpoint?130.f:64.f)+std::clamp(p.pitch*5.f,-1.f,1.f);
+                float time=(landing-p.pos.z)/p.vel.z;
+                if(time>1&&time<2)
+                    p.vel.y=.5f*gravity*(time+dt)-p.pos.y/time;
+            }
             p.grounded=false;
             p.ventBuffer=p.jumpBuffer=p.coyote=0;
             game.events.push_back({Cue::Vent,p.pos,launch,speed});
@@ -387,7 +395,7 @@ struct Tick {
             if(s.level==4&&bank.power()>35000) {
                 // The magnetic rails guide a steeply aimed lift toward the
                 // alternating receiving deck. Looking level still surfs freely.
-                float dz=(s.checkpoint%2?1.f:23.f)-p.pos.z;
+                float dz=(s.checkpoint%2?10.f:14.f)-p.pos.z;
                 if(p.pitch>.64f&&p.aim().z*dz>0&&!in.brake) {
                     float drive=std::clamp(dz*3.f,-14.f,14.f);
                     acceleration.x=(-p.pos.x*2-p.vel.x)*6;
@@ -399,6 +407,17 @@ struct Tick {
         }
         p.vel=limit(p.vel,42);
         p.vel.y-=gravity*dt*(wallRun ? .3f : 1.f);
+        if(s.level==4&&s.kills>s.checkpoint&&!p.grounded&&!in.brake) {
+            // The receiving brake only pulls horizontally after clearing
+            // the lip. Until then the rider stays in the open centre bore.
+            float high=p.pos.y-50*(s.checkpoint+1);
+            if(high<0)p.vel.z=0;
+            else {
+                float flight=(p.vel.y+std::sqrt(p.vel.y*p.vel.y+2*gravity*high))/gravity;
+                float dz=(s.checkpoint%2?1.f:23.f)-p.pos.z;
+                p.vel.z=std::clamp(dz/std::max(.08f,flight),-18.f,18.f);
+            }
+        }
         Vec3 old=p.pos;
         p.pos+=p.vel*dt;
         auto wall=[](float& x,float& v,float lo,float hi) {
@@ -407,7 +426,16 @@ struct Tick {
         };
         wall(p.pos.x,p.vel.x,-10+radius,10-radius);
         wall(p.pos.z,p.vel.z,-5+radius,ends[s.level]-radius);
+        // The atrium's striped safety strip stops an accidental walk into
+        // the first shaft. Jumping releases the strip immediately.
+        if(s.level==1&&!s.stepped&&p.grounded&&old.z<=8&&p.pos.z>8-radius) {
+            p.pos.z=8-radius;p.vel.z=0;
+        }
         wall(p.pos.y,p.vel.y,-60,s.level==4?421.f:s.level==6?45.f:23-height);
+        if(s.level==4&&old.y<50*(s.checkpoint+1)&&p.pos.y>50*s.checkpoint+25) {
+            if(s.checkpoint%2)wall(p.pos.z,p.vel.z,7.8f,29-radius);
+            else wall(p.pos.z,p.vel.z,-5+radius,16.2f);
+        }
         if (!s.level&&old.z < 65-radius && p.pos.z >= 65-radius && p.pos.y<3) {
             p.pos.z=65-radius-.0001f;
             p.vel.z=0;
@@ -431,15 +459,22 @@ struct Tick {
             float x=b.half.x+radius-std::abs(d.x), z=b.half.z+radius-std::abs(d.z);
             if (x<=0 || z<=0 || d.y+height < -b.half.y) continue;
             float top=b.pos.y+b.half.y;
+            if(b.kind==Gate&&s.level==1)top=24; // the bulkhead reaches the roof
             if(s.level==2&&b.kind==Pendulum&&old.y>=.7f&&old.y<top&&p.vel.y<9&&std::abs(b.pos.z-b.home.z)<4) {
                 // Catch the moving tread on the upswing of a jump.
-                p.pos.y=top;p.vel.y=0;floor=top;
+                p.pos.y=top;p.vel.y=0;
                 p.pos+=b.vel*dt;
+                floor=p.pos.y;
                 continue;
             }
             if (old.y>=top-.09f && p.vel.y<=0) {
+                if (b.kind==Pendulum) {
+                    // Resolve feet against the moving tread at the end of
+                    // the tick so the upswing doesn't cancel a grounded jump.
+                    p.pos+=b.vel*dt;
+                    top+=b.vel.y*dt;
+                }
                 floor=std::max(top,floor);
-                if (b.kind==Pendulum) p.pos+=b.vel*dt;
                 if(s.level==1&&b.kind==Block&&b.home.z==12&&p.pos.y<=top+.03f)s.stepped=true;
             } else if (p.pos.y<top) {
                 if ((b.kind==Ram && b.state==2) || (b.kind==Block && b.vel.y<-4&&s.level!=1)
@@ -664,7 +699,7 @@ struct Tick {
 
     void mortar(Body& b,float speed) {
         Vec3 d=p.eye()-b.pos;
-        float travel=std::max(.22f,std::hypot(d.x,d.z)/speed);
+        float travel=std::max(s.level==2?.43f:.22f,std::hypot(d.x,d.z)/speed);
         Vec3 v=d/travel+up*(gravity*travel*.5f);
         if(Body* shell=projectile(Shell,b.pos,v,.28f,55))emit(Cue::Shoot,*shell,length(v),norm(v));
     }
@@ -946,7 +981,9 @@ void Game::load(int level) {
     };
     auto monolith=[&](float x,float z) {place(Pillar,{x,3,z},{1,3,1},13750);};
     auto rig=[&](float x,float z) {place(Ram,{x,1.15f,z},{1.05f,1.15f,1.5f},1200);};
-    auto turret=[&](Kind kind,float x,float z) {place(kind,{x,1.6f,z},{1.5f,1.6f,1.5f},2100);};
+    auto turret=[&](Kind kind,float x,float z,float delay=0.f) {
+        place(kind,{x,1.6f,z},{1.5f,1.6f,1.5f},2100).timer=delay;
+    };
     switch(s.level) {
     case 1:
         place(Block,{0,14,12},{1.8f,.85f,1.9f},2000).timer=.55f;
@@ -981,7 +1018,8 @@ void Game::load(int level) {
     case 5:
         s.pulse=3;
         for(float z:{32.f,68.f})for(float x:{-6.f,6.f})monolith(x,z);
-        rig(0,22);turret(Hopper,4,40);
+        // Let the player return the first charge before the shell arrives.
+        rig(0,22);turret(Hopper,4,40,.9f);
         place(Striker,{-4,1.6f,44},{1,1,1},3600);
         turret(Gyro,0,60);rig(3,83);
         turret(Hopper,-4,96);
@@ -1038,7 +1076,8 @@ const Body* Game::catchTarget() const {
         // A nearby stone can be harvested without pixel hunting. A threat
         // approaching head-on gets priority over incidental falling debris.
         float facing=dot(norm(d),p.aim());
-        if (range>2.4f && facing<-.2f&&s.level!=6&&b.kind!=Lift&&b.kind!=Girder) return;
+        bool riding=s.level==2&&b.kind==Pendulum&&range<4.2f;
+        if (range>2.4f && facing<-.2f&&s.level!=6&&b.kind!=Lift&&b.kind!=Girder&&!riding) return;
         float rank=range-facing*2;
         if (b.kind==Shell || b.kind==Ram) rank-=6;
         if(s.level==6&&b.tier)rank-=12;
@@ -1091,7 +1130,7 @@ void Game::step(Input in) {
         int next=s.checkpoint;
         Vec3 spawn{};
         bool enemies=false;
-        for(auto& b:s.bodies)if(b.active&&(b.kind==Ram||b.kind==Hopper||b.kind==Striker||b.kind==Gyro))enemies=true;
+        for(auto& b:s.bodies)if(b.active&&(b.kind==Ram||b.kind==Hopper||b.kind==Striker||b.kind==Gyro||b.kind==Gate))enemies=true;
         if(s.level==4) {
             if(p.grounded&&next<8&&p.pos.y>=50*(next+1)&&s.kills>next) {
                 ++next;

@@ -76,11 +76,49 @@ int main() {
     // A missed crossing and a missed floor-vent both cost the attempt.
     for(int level:{1,2,6}) {
         g.load(level);
-        for(int i=0;i<1000&&!g.s.dead;i++)g.step({.move=level==6?0.f:1.f});
+        for(int i=0;i<1000&&!g.s.dead;i++)g.step({.move=level==6?0.f:1.f,.jump=level==1&&i==70});
         assert(g.s.dead);
         for(int i=0;i<16;i++)g.step({});
         assert(!g.s.dead&&g.s.tick<10&&g.s.level==level);
     }
+    // Even a high vault must stop at the intact bulkhead.
+    g.load(1);
+    g.s.stepped=true;
+    g.s.player.pos={0,10,28};
+    g.s.player.vel={0,2,31};
+    g.s.player.grounded=false;
+    for(int i=0;i<36;++i)g.step({.move=1});
+    assert(g.s.player.pos.z<30);
+
+    // Ride the tread facing the next pier, react to the catch cue, then
+    // coast through a full 50 m crossing without midair corrections.
+    for(int response:{24,36}) {
+        g.load(2);
+        for(int i=0;i<184;++i)g.step({});
+        auto& p=g.s.player;
+        for(auto& b:g.s.bodies)if(b.kind==Pendulum&&b.home.z==9)
+            p.pos=b.pos+Vec3{0,b.half.y,1};
+        for(int i=0;i<response;++i)g.step({});
+        assert(p.grounded&&p.pos.y>2&&g.catchTarget()&&g.catchTarget()->kind==Pendulum);
+        g.step({.grab=true});
+        for(int i=0;i<response;++i)g.step({});
+        g.step({.vent=true});
+        for(int i=0;i<240&&!g.s.dead&&!g.s.checkpoint;++i)g.step({});
+        assert(!g.s.dead&&g.s.checkpoint==1&&p.grounded);
+    }
+
+    // Approach the receiving deck from below, then check a descent
+    // across its surface. The brake rail must release above the lip.
+    g.load(4);
+    auto& rider=g.s.player;
+    rider.grounded=false;
+    rider.pos={0,46,16.2f};rider.vel={0,20,10};
+    g.step({});
+    assert(rider.pos.z<=16.2f);
+    rider.pos={0,50.02f,19};rider.vel={0,-4,0};
+    g.step({});
+    assert(rider.grounded&&rider.pos.y==50&&rider.pos.z>=18);
+
     // The flywheel can only be damaged while exposed, with a perfect
     // bank and a direct, correctly aimed counter-injection.
     for(int scenario=0;scenario<5;scenario++) {
