@@ -1,42 +1,46 @@
 # Impulse Bank
 
-A first-person Windows action-platformer set in one continuous industrial proving ground. Catch a falling mass, steer its momentum across a gap, and fire through a concrete pillar into a machine. Each of the four chambers has a different way to use the same capacitor.
+**K-Range 04 • The Alpine Kinetic Directorate** is a six-tier, first-person action-platformer for Windows. The dam's flywheels are still accelerating. Take the Mark-IV capacitor from the drop-test atrium to the inertia core and break the resonance loop. Painted load diagrams, damaged machinery and the sounds of the dam tell the story.
 
 ## Play
 
-Extract the entire Windows build and open **ImpulseBank.exe**. Keep the adjacent DLLs, licenses, **art** and **shaders** folders together. The game uses a DirectX 12 GPU with DXR 1.1 and Shader Model 6.5, a current graphics driver, keyboard and mouse. The tested host uses Windows and an NVIDIA GeForce RTX 5080 Laptop GPU.
+Extract the entire Windows build and open **ImpulseBank.exe**. Keep the adjacent DLLs, licenses, **art**, **audio** and **shaders** folders together. The game uses a DirectX 12 GPU with DXR 1.1 and Shader Model 6.5, a current graphics driver, keyboard and mouse. The tested host uses Windows and an NVIDIA GeForce RTX 5080 Laptop GPU.
 
-The game opens borderless at the desktop resolution. Launch with `--windowed` for a 1280 × 720 window. Use the mouse or W / S and Enter in menus. **Watch Demo** runs the entire route through the same simulation as a live run. **Field Manual** is also available while paused.
+The game opens borderless at the desktop resolution. Launch with `--windowed` for a 1280 × 720 window. Choose **Start Campaign** with the mouse or W / S and Enter. **Tier Select** opens all six locations from the start. Highlight a tier and press **D** to watch its route, or Enter to play it. **Watch Demo** runs the original four-chamber proving ground. The **Field Manual** is available while paused.
+
+The game saves your current tier and personal bests in `%LOCALAPPDATA%\Impulse Bank\campaign-v1.txt`. A checkpoint lasts for the current attempt. After closing the game, Continue starts at the beginning of the saved tier. Previews and automated tests leave your records alone.
 
 ### First run
 
-1. **Shaft.** Start facing forward. Stand still until the center block drops into reach. Right-click when the gold prompt appears. Hold W and jump just before the striped edge. Look level while the stored vector pulls you across the 25 m gap. Left-click at the center pillar on landing to punch through it and the Sentinel. The crane drops replacement blocks if you miss.
-2. **Courtyard.** Right-click a flying fragment to catch it and left-click to fire it while it is suspended. Approach the swinging counterweight with an empty bank. Catch near the bottom of its swing, face the raised deck and press Q to vault.
-3. **Combat hall.** Catch the charging Ram-Rig, then fire into its exposed radiator. Use a side block or a mortar shell for the second Gyro-Sentinel. Shoot through the central pillar. Destroy both enemies to open the gate.
-4. **Flywheel.** Stay near the twin drop pads beyond the gate. Catch a falling block, brake with Shift and jump the expanding shockwave. Shoot the bright central clutch when it opens. Three penetrating hits end the run.
+1. Walk to the striped edge of the **Drop-Test Atrium**. Right-click on the gold catch prompt. Jump forward onto the suspended hammer, then jump again to the far side. Aim at the blast door and left-click. Catch the Ram-Rig's charge and fire into its exposed radiator.
+2. In the **Spillway Galleries**, jump onto each swinging weight and catch it near the bottom of the arc. Face straight across the 50 m gap and press Q. Release Shift until you land. Aim at each Hopper and return its own shell while it is suspended.
+3. Let a Ram break a column in the **Ballistics Foundry**. Catch the flying concrete to keep the chain alive. A Gyro-Sentinel needs a hit above 250 m/s through its central weak point. Use a charged tungsten shot if a heavy shard bounces off.
+4. Catch a rising lift in the **Thermal Siphon**. Look steeply up toward the opposite deck and hold W. Vent with Q when the Striker is within 16 vertical metres. Release movement to settle onto the catwalk. Turn around for the next lift. Eight landings cover 400 m.
+5. In the **Acoustic Dampening Vault**, the bass pulse warns of falling steel. Step aside or catch a girder to power your next shot. Keep moving and clear both groups of machines.
+6. In the **Inertia Core**, press Q from the floor just before a shockwave arrives. Right-click a flying mass as it enters reach, aim at the exposed copper clutch and press E + left mouse. After each launch, right-click on the way down to arrest your fall. Three perfect injections shut the wheel down.
 
 ### Controls
 
 | Input | Action |
 | --- | --- |
 | W A S D, mouse | Move and aim. The bank slews toward the view. |
-| Right mouse | Open a 140 ms catch window. The first 45 ms inside reach give a perfect catch. |
-| Left mouse | Fire a 0.15 kg tungsten slug or the caught shard while it is frozen. |
+| Right mouse | Open a 140 ms catch window or arrest a fast fall. Perfect timing covers the first 45 ms inside reach, widened to 140 ms in the core. |
+| Left mouse | Fire a 0.15 kg tungsten slug, a suspended shard or a captured spillway shell. |
 | E + left mouse | Transfer the bank into a nearby block, Ram, shell or fragment under the reticle. |
 | Space | Jump. Hold toward a wall at speed to wall-run and jump to kick off. |
 | Q | Vent into a forward vault. Look higher to trade distance for height. |
 | Shift | Brake and hold the bank's world direction while turning. |
-| R / Backspace | Restart the arena / retry the current checkpoint. |
+| R / Backspace | Restart the tier / retry the current checkpoint. |
 | Esc | Pause, back out of menus or exit the demo. |
 | H / F1 / T | Toggle HUD, guidance or timer. |
 | F2 | Open Graphics from the title, pause screen or gameplay. Use Up / Down to select a row, Left / Right to change its value and Esc to go back. |
 | F3 / F4 | Show telemetry or switch between a 144 FPS cap and uncapped output. |
 | Minus / plus | Adjust sensitivity in 10% increments. |
-| M | Mute or unmute game audio. |
+| M | Mute or unmute music and game effects together. |
 
 The wrist coils and lower-left gauge warn of heat buildup. Listen for rising metallic ticks above 65%. A full bank at maximum load overheats in about 4.5 seconds at base flow. At 100% the capacitor vents automatically and throws you opposite the stored vector. Chain catches, fast discharges, breaches and kills within 2.8 seconds to slow heating and extend shard reach.
 
-The clock follows simulation time. Retrying restores the saved checkpoint time. Use R for a fresh run.
+The clock follows simulation time. Retrying restores the saved checkpoint time. Use R for a fresh run. The supplied track **Force-Field Rally** plays quietly beneath the effects, dips during catches and fades with the final shutdown.
 
 ## Graphics and latency
 
@@ -51,9 +55,9 @@ The menu shows which features the adapter and driver report as available. An SDK
 
 ## Rebuild from source
 
-The repository includes the original PDF, the ZIP's Markdown requirements and all three original plates. The title uses the catch image, the pause screen and manual use the vista, and victory uses the discharge image. Procedural geometry, physical bodies, visual effects and audio run live.
+The source includes the campaign plan in `impulse-bank-spec/K-RANGE-04.md`, the ZIP's Markdown requirements and all three original plates. The title uses the catch image, the pause screen and manual use the vista, and victory uses the discharge image. Geometry, physical bodies, visual effects and positional audio run live.
 
-Tested with MinGW-w64 GCC 16.1, Ninja, CMake 4.3 and the x64 Windows SDK 10.0.26100.0 DXC. The CMake project requires C++20 and CMake 3.24 or newer. DXC can be on PATH or in the Windows Kits directory. The MinGW build statically links the compiler runtime.
+Tested with MinGW-w64 GCC 16.1, Ninja, CMake 4.3 and the x64 Windows SDK 10.0.26100.0 DXC. The CMake project requires C++20 and CMake 3.24 or newer. DXC can be on PATH or in the Windows Kits directory. Put FFmpeg on PATH to decode `Force-Field Rally.mp3` into 48 kHz stereo PCM during the build. The packaged game runs without FFmpeg. The MinGW build statically links the compiler runtime.
 
 For an NVIDIA-enabled build, run the following in PowerShell. The fetch script downloads the pinned Windows SDK, verifies its SHA-256 digest and unpacks it under `build/sdk`. Pass `-Archive <path>` to the script to use a local SDK ZIP. NVIDIA binaries stay outside Git. The install step copies the selected production DLLs and notices to the local package.
 
@@ -67,7 +71,9 @@ cmake --install build --prefix dist/ImpulseBank
 
 For a native build, skip the download and configure a fresh directory with `-DIB_STREAMLINE=OFF` and `-DIB_REQUIRE_STREAMLINE_TESTS=OFF`. The default `AUTO` detects an existing SDK. `IB_STREAMLINE_ROOT` selects a different extracted SDK directory. Set `IB_STREAMLINE_MFG=OFF` to omit the generation runtime. Use fresh build and install directories when changing the set of packaged DLLs.
 
-With `IB_GPU_TESTS=OFF`, CTest runs the temporal, physics and offline audio suites. The DX12 tests run hidden and muted. `IB_REQUIRE_STREAMLINE_TESTS=ON` makes the graphics check fail if DLSS or Reflex is unavailable.
+With `IB_GPU_TESTS=OFF`, CTest runs the campaign, temporal, physics and offline audio suites. The DX12 tests run hidden and muted. `IB_REQUIRE_STREAMLINE_TESTS=ON` makes the graphics check fail if DLSS or Reflex is unavailable.
+
+For a complete 1600 × 900 gameplay movie, run `python scripts/record_campaign.py build K-Range-04.mp4` from the source directory with a fresh output filename. The recorder samples the live renderer at 30 FPS and mixes the same input sequence offline, including music, at 48 kHz.
 
 ## Verification tools
 
@@ -79,6 +85,8 @@ Run these commands in the directory containing the built game. The diagnostics w
 .\ImpulseBank.exe --prewarm | Out-Null
 .\ImpulseBank.exe --check-controls | Out-Null
 .\ImpulseBank.exe --check-graphics --require-streamline | Out-Null
+.\ImpulseBank.exe --check-campaign | Out-Null
+.\ImpulseBank.exe --capture-campaign --dlss-quality | Out-Null
 .\ImpulseBank.exe --benchmark | Out-Null
 .\ImpulseBank.exe --benchmark --4k --dlss-quality --reflex-boost | Out-Null
 .\ImpulseBank.exe --benchmark --4k --dlss-balanced --reflex-boost | Out-Null
@@ -91,6 +99,7 @@ Run these commands in the directory containing the built game. The diagnostics w
 - **Prewarm** prepares the local driver-specific `pipeline-cache.bin` without playing. Run twice and compare hits, misses and saves in `prewarm.txt`. The game also checks and rebuilds this cache at startup. Keep the cache local to the machine.
 - **Controls** exercises a private window's menu, mouse catch, focus recovery, keyboard surf, checkpoint and restart handlers. It records input-handler-to-GPU-fence time in `controls.txt`.
 - **Graphics** drives the menu through resolutions, Reflex modes and available frame multipliers, then back to native. It verifies reconstruction, history resets, camera and marker counts, and generation status in `graphics.txt`. Omit `--require-streamline` for fallback testing.
+- **Campaign** uses the actual menu and gameplay simulation to clear every tier. The timed check writes per-tier performance, kills, breaches and checkpoints to `campaign.txt`. The capture variant saves the title, selector, six moments per tier and every completion screen. Omit `--dlss-quality` to capture in native mode.
 - **Benchmark** runs one rendered frame per tick, unpaced, including combat and destruction. The default resolution is 2560 × 1440. Check `benchmark.txt` for separate mode and performance results. `frames.csv` records GPU and wall intervals plus visibility, shading, reconstruction and postprocessing costs for each tick. A nonzero exit indicates a failed check. The gates include 120 rendered FPS, 9.5 ms p99 wall and GPU times, 11.2 GB sampled local memory and 12 seconds to startup. Use `--reflex-off` to compare with low latency disabled.
 - **Frame Generation testing** uses `--visible` so NVIDIA can present interpolated frames. The muted window closes at the end of the run. Esc cancels it. These tests also require at least 95% of the requested multiplier and 240 presentations per second. A hidden window can report a healthy SDK status while producing no extra presentations.
 - **Capture** writes BMPs of the menus and selected gameplay ticks plus `capture.txt`. Frame readback affects timing. Use the benchmark for measurements.
