@@ -138,7 +138,7 @@ struct Streamline::Runtime {
         p.flags=Flags::eDisableCLStateTracking|Flags::eUseManualHooking|Flags::eUseFrameBasedResourceTagging;
         p.pathsToPlugins=&pluginPath;p.numPathsToPlugins=1;
         p.featuresToLoad=features;p.numFeaturesToLoad=UINT(std::size(features));
-        p.engine=sl::EngineType::eCustom;p.engineVersion="0.2.0";
+        p.engine=sl::EngineType::eCustom;p.engineVersion="0.3.0";
         p.projectId="16023108-f2b3-40d7-900d-5f15dba79ce1";
         p.renderAPI=sl::RenderAPI::eD3D12;
         initialized=check(slInit(p,sl::kSDKVersion),"Streamline initialization");
