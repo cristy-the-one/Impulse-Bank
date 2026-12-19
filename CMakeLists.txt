@@ -41,15 +41,29 @@ target_sources(ImpulseBank PRIVATE src/streamline.cpp)
 include(cmake/Streamline.cmake)
 target_link_libraries(ImpulseBank PRIVATE kinetics d3d12 dxgi dxguid windowscodecs ole32 gdi32 ${AUDIO_LIB} winmm)
 add_dependencies(ImpulseBank pipelines)
+# Decode once when building. The player and offline mixer share the same
+# stereo samples and need no runtime codec or external player.
+find_program(FFMPEG ffmpeg REQUIRED)
+set(music_source "${CMAKE_CURRENT_SOURCE_DIR}/Force-Field Rally.mp3")
+set(music_pcm "${CMAKE_BINARY_DIR}/audio/Force-Field Rally.pcm")
+add_custom_command(OUTPUT "${music_pcm}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/audio"
+    COMMAND "${FFMPEG}" -nostdin -loglevel error -y -i "${music_source}"
+            -map 0:a:0 -ar 48000 -ac 2 -f s16le "${music_pcm}"
+    DEPENDS "${music_source}" VERBATIM)
+add_custom_target(soundtrack DEPENDS "${music_pcm}")
+add_dependencies(ImpulseBank soundtrack)
 file(COPY impulse-bank-spec/art DESTINATION "${CMAKE_BINARY_DIR}")
 if(CMAKE_CONFIGURATION_TYPES)
     add_custom_target(stage_game_assets
         COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/shaders" "$<TARGET_FILE_DIR:ImpulseBank>/shaders"
         COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/art" "$<TARGET_FILE_DIR:ImpulseBank>/art"
-        DEPENDS pipelines VERBATIM)
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/audio" "$<TARGET_FILE_DIR:ImpulseBank>/audio"
+        DEPENDS pipelines soundtrack VERBATIM)
     add_dependencies(ImpulseBank stage_game_assets)
 endif()
 install(TARGETS ImpulseBank RUNTIME DESTINATION .)
+install(FILES "${music_pcm}" DESTINATION audio)
 install(DIRECTORY "${CMAKE_BINARY_DIR}/shaders" impulse-bank-spec/art DESTINATION .)
 install(FILES README.md VALIDATION.md DESTINATION .)
 include(CTest)
@@ -65,6 +79,10 @@ if(BUILD_TESTING)
     add_test(NAME temporal COMMAND temporal_tests)
     target_link_libraries(game_tests PRIVATE kinetics)
     add_executable(audio_tests src/audio.cpp)
+    add_dependencies(audio_tests soundtrack)
+    if(CMAKE_CONFIGURATION_TYPES)
+        add_dependencies(audio_tests stage_game_assets)
+    endif()
     install(TARGETS audio_tests RUNTIME DESTINATION .)
     target_compile_definitions(audio_tests PRIVATE IB_AUDIO_TEST)
     target_link_libraries(audio_tests PRIVATE kinetics ${AUDIO_LIB} ole32)
@@ -88,5 +106,7 @@ if(BUILD_TESTING)
         endif()
         add_test(NAME render_budget COMMAND ImpulseBank --benchmark)
         set_tests_properties(controls graphics render_budget PROPERTIES RUN_SERIAL TRUE TIMEOUT 90)
+        add_test(NAME campaign_render COMMAND ImpulseBank --check-campaign)
+        set_tests_properties(campaign_render PROPERTIES RUN_SERIAL TRUE TIMEOUT 240)
     endif()
 endif()

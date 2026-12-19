@@ -5,6 +5,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <vector>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -605,9 +608,41 @@ struct Engine {
     }
 };
 
+// Decode at build time and load once, before the audio callback can start.
+// The score has its own clock, independent of room and physics resets.
+struct Music {
+    using Sample = std::array<int16_t,2>;
+    std::vector<Sample> track;
+    size_t cursor{};
+    float gain{1};
+
+    void load() {
+        wchar_t exe[32768];
+        DWORD n=GetModuleFileNameW(nullptr,exe,DWORD(std::size(exe)));
+        if (!n || n==std::size(exe)) return;
+        auto path=std::filesystem::path(exe).parent_path()/L"audio"/L"Force-Field Rally.pcm";
+        std::ifstream in(path,std::ios::binary|std::ios::ate);
+        std::streamoff bytes=in.tellg();
+        if (bytes<=0 || bytes>256*1024*1024 || bytes%sizeof(Sample)) return;
+        track.resize(bytes/sizeof(Sample));
+        if (!in.seekg(0).read(reinterpret_cast<char*>(track.data()),bytes)) track.clear();
+    }
+
+    Stereo tick(float target) {
+        constexpr int fade=samples(.012f);
+        float edge=unit(float(std::min(cursor,track.size()-1-cursor))/fade);
+        const auto& v=track[cursor++];
+        if (cursor==track.size()) cursor=0;
+        // Follow the shutdown, then ease back into the menu after the silence.
+        approach(gain,target,target<gain?.00045f:.000016f);
+        return Stereo{float(v[0]),float(v[1])}*(.18f/32768.f*edge*gain);
+    }
+};
+
 struct Mixer {
     Engine engine;
     Concrete room;
+    Music music;
     Frame frame;
     float targetHz{}, targetDelay{};
 
@@ -628,12 +663,15 @@ struct Mixer {
 
     void render(Stereo* output, int frames) {
         auto& e = engine;
+        float score=frame.playing && frame.finale>0 ? frame.finale : 1.f;
         for (int i=0; i<frames; ++i) {
             e.details(frame);
             Stereo bed = e.atmosphere(frame);
             Stereo fx = e.voices.tick(e.rng);
             Stereo load = e.load(frame,targetHz,targetDelay);
             Stereo wet = room.tick(.5f*(fx.l+fx.r)+.19f*(bed.l+bed.r)+.1f*(load.l+load.r),frame.zone);
+            if (!music.track.empty() && (!frame.muted || e.master>0))
+                bed = bed+music.tick(score);
             // Let the relay clack and thump punch through a 45 ms vacuum.
             if (e.drop > 0) {
                 float sweep = e.drop / float(samples(.045f));
@@ -676,6 +714,9 @@ struct Audio::Output final : IXAudio2VoiceCallback {
         coInit = SUCCEEDED(CoInitializeEx(nullptr,COINIT_MULTITHREADED));
         if (FAILED(XAudio2Create(&device,0,XAUDIO2_DEFAULT_PROCESSOR))) return;
         if (FAILED(device->CreateMasteringVoice(&bus,2,sound::hz,0,nullptr,nullptr,AudioCategory_GameEffects))) return;
+#ifndef IB_AUDIO_TEST
+        mixer.music.load();
+#endif
         WAVEFORMATEX fmt{WAVE_FORMAT_IEEE_FLOAT,2,sound::hz,sound::hz*8,8,32,0};
         if (FAILED(device->CreateSourceVoice(&voice,&fmt,XAUDIO2_VOICE_NOPITCH,1,this,nullptr,nullptr))) return;
         if (FAILED(voice->Start(0,0))) {
@@ -740,7 +781,6 @@ void Audio::update(const Game& game, bool playing, bool muted) {
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
 #include <iostream>
 #include <random>
 #include <string>
@@ -755,6 +795,7 @@ static int campaignAudio() {
     constexpr int perTick=samples(dt),ticksPerFrame=4;
     static_assert(perTick*ticksPerFrame*30==hz);
     auto mixer=std::make_unique<Mixer>();
+    mixer->music.load();
     auto game=std::make_unique<Game>();
     std::array<Stereo,perTick> buffer;
     std::vector<int16_t> pcm;
@@ -1020,6 +1061,32 @@ int main(int argc, char** argv) {
     energy(300);
     auto quiet=energy(20);
     check(shear.l>10&&quiet.l<.0005f*shear.l,"rotor failure decays into silence");
+
+    // A deterministic stereo signal exercises the music path without needing
+    // a playback device or changing the effects-only levels measured above.
+    m=std::make_unique<Mixer>();
+    auto& music=m->music;
+    music.track.assign(2400,{16384,-8192});
+    check(energy(1).l==0 && music.cursor==0,"silent before the first audio update");
+    f={};
+    f.muted=false;
+    m->submit(f);
+    auto menu=energy(3);
+    check(menu.l>1 && menu.r>.2f && music.cursor==1440,"menu music in both channels");
+    f.playing=f.reset=true;
+    m->submit(f);
+    auto v=music.tick(1);
+    check(music.cursor==1441 && std::abs(v.l-.09f)<1e-5f && std::abs(v.r+.045f)<1e-5f,
+          "stereo music level and continuity on restart");
+    music.cursor=music.track.size()-1;
+    check(music.tick(1).l==0 && music.tick(1).l==0 && music.cursor==1,"loop seam fades to zero");
+    f.finale=.001f;
+    m->submit(f);
+    energy(100);
+    check(music.gain<.002f,"shutdown fades the music");
+    f.muted=true;
+    m->submit(f);
+    check(energy(1).l==0,"music respects mute");
     std::printf("Audio OK | left %.1f dB, right %.1f dB | 1 s fracture stress mix %.2f ms\n",
         10*std::log10(left.l/left.r),10*std::log10(right.r/right.l),ms);
 }
